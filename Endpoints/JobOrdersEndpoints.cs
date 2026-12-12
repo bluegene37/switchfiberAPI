@@ -130,7 +130,13 @@ public static class JobOrdersEndpoints
 
     public static void MapJobOrdersEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/JobOrders").WithTags("JobOrders");
+        MapGroup(app.MapGroup("/api/JobOrders").WithTags("JobOrders"), defaultPaged: false);
+        MapGroup(app.MapGroup("/api/v2/JobOrders").WithTags("JobOrders v2"), defaultPaged: true);
+    }
+
+    private static void MapGroup(RouteGroupBuilder group, bool defaultPaged)
+    {
+        var listPolicy = defaultPaged ? "PagedList" : "UnpagedList";
 
         group.MapGet("/", (
             HttpContext ctx,
@@ -143,8 +149,8 @@ public static class JobOrdersEndpoints
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, accountNo, applicationId, status, onsiteStatus, assignedEmail, fromDate, toDate, createdBy: null, forcePaged: false, ct))
-            .CacheOutput("UnpagedList");
+            QueryJobOrdersAsync(ctx, db, accountNo, applicationId, status, onsiteStatus, assignedEmail, fromDate, toDate, createdBy: null, forcePaged: defaultPaged, ct))
+            .CacheOutput(listPolicy);
 
         group.MapGet("/paged", (
             HttpContext ctx,
@@ -165,8 +171,8 @@ public static class JobOrdersEndpoints
             HttpContext ctx,
             SqlConnectionFactory db,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, null, null, status, null, null, null, null, null, forcePaged: false, ct))
-            .CacheOutput("UnpagedList");
+            QueryJobOrdersAsync(ctx, db, null, null, status, null, null, null, null, null, forcePaged: defaultPaged, ct))
+            .CacheOutput(listPolicy);
 
         group.MapGet("/status-assigned", (
             HttpContext ctx,
@@ -174,8 +180,8 @@ public static class JobOrdersEndpoints
             [FromQuery] string? status,
             [FromQuery] string? assignedEmail,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, null, null, status, null, assignedEmail, null, null, null, forcePaged: false, ct))
-            .CacheOutput("UnpagedList");
+            QueryJobOrdersAsync(ctx, db, null, null, status, null, assignedEmail, null, null, null, forcePaged: defaultPaged, ct))
+            .CacheOutput(listPolicy);
 
         group.MapGet("/status-date", (
             HttpContext ctx,
@@ -184,8 +190,8 @@ public static class JobOrdersEndpoints
             [FromQuery] DateTime? dateFrom,
             [FromQuery] DateTime? dateTo,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, null, null, status, null, null, dateFrom, dateTo, null, forcePaged: false, ct))
-            .CacheOutput("UnpagedList");
+            QueryJobOrdersAsync(ctx, db, null, null, status, null, null, dateFrom, dateTo, null, forcePaged: defaultPaged, ct))
+            .CacheOutput(listPolicy);
 
         group.MapGet("/applicationid/{applicationId}", (
             string applicationId,
@@ -193,8 +199,8 @@ public static class JobOrdersEndpoints
             HttpContext ctx,
             SqlConnectionFactory db,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, null, applicationId, null, null, null, null, null, createdBy, forcePaged: false, ct))
-            .CacheOutput("UnpagedList");
+            QueryJobOrdersAsync(ctx, db, null, applicationId, null, null, null, null, null, createdBy, forcePaged: defaultPaged, ct))
+            .CacheOutput(listPolicy);
 
         group.MapGet("/{id:int}", async (int id, SqlConnectionFactory db, CancellationToken ct) =>
         {

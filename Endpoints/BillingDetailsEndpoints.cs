@@ -74,7 +74,13 @@ public static class BillingDetailsEndpoints
 
     public static void MapBillingDetailsEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/BillingDetails").WithTags("BillingDetails");
+        MapGroup(app.MapGroup("/api/BillingDetails").WithTags("BillingDetails"), defaultPaged: false);
+        MapGroup(app.MapGroup("/api/v2/BillingDetails").WithTags("BillingDetails v2"), defaultPaged: true);
+    }
+
+    private static void MapGroup(RouteGroupBuilder group, bool defaultPaged)
+    {
+        var listPolicy = defaultPaged ? "PagedList" : "UnpagedList";
 
         group.MapGet("/", (
             HttpContext ctx,
@@ -86,8 +92,8 @@ public static class BillingDetailsEndpoints
             [FromQuery] string? barangay,
             [FromQuery] string? plan,
             CancellationToken ct) =>
-            QueryBillingDetailsAsync(ctx, db, accountNo, status, billingStatus, username, barangay, plan, forcePaged: false, ct))
-            .CacheOutput("UnpagedList");
+            QueryBillingDetailsAsync(ctx, db, accountNo, status, billingStatus, username, barangay, plan, forcePaged: defaultPaged, ct))
+            .CacheOutput(listPolicy);
 
         group.MapGet("/paged", (
             HttpContext ctx,

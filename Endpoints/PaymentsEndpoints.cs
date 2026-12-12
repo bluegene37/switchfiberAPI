@@ -54,7 +54,13 @@ public static class PaymentsEndpoints
 
     public static void MapPaymentsEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/Payments").WithTags("Payments");
+        MapGroup(app.MapGroup("/api/Payments").WithTags("Payments"), defaultPaged: false);
+        MapGroup(app.MapGroup("/api/v2/Payments").WithTags("Payments v2"), defaultPaged: true);
+    }
+
+    private static void MapGroup(RouteGroupBuilder group, bool defaultPaged)
+    {
+        var listPolicy = defaultPaged ? "PagedList" : "UnpagedList";
 
         group.MapGet("/", (
             HttpContext ctx,
@@ -65,8 +71,8 @@ public static class PaymentsEndpoints
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryPaymentsAsync(ctx, db, accountNo, status, paymentMethod, fromDate, toDate, forcePaged: false, ct))
-            .CacheOutput("UnpagedList");
+            QueryPaymentsAsync(ctx, db, accountNo, status, paymentMethod, fromDate, toDate, forcePaged: defaultPaged, ct))
+            .CacheOutput(listPolicy);
 
         group.MapGet("/paged", (
             HttpContext ctx,
@@ -98,8 +104,8 @@ public static class PaymentsEndpoints
 
             var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY id DESC");
             return await ReadQueryExecutor.ExecuteListAsync<PaymentDto>(
-                ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged: false, ct: ct);
-        }).CacheOutput("UnpagedList");
+                ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged: defaultPaged, ct: ct);
+        }).CacheOutput(listPolicy);
 
         group.MapGet("/{id}", async (
             string id,

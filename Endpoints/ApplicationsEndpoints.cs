@@ -66,7 +66,13 @@ public static class ApplicationsEndpoints
 
     public static void MapApplicationsEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/Applications").WithTags("Applications");
+        MapGroup(app.MapGroup("/api/Applications").WithTags("Applications"), defaultPaged: false);
+        MapGroup(app.MapGroup("/api/v2/Applications").WithTags("Applications v2"), defaultPaged: true);
+    }
+
+    private static void MapGroup(RouteGroupBuilder group, bool defaultPaged)
+    {
+        var listPolicy = defaultPaged ? "PagedList" : "UnpagedList";
 
         group.MapGet("/", (
             HttpContext ctx,
@@ -77,8 +83,8 @@ public static class ApplicationsEndpoints
             [FromQuery] string? barangay,
             [FromQuery] string? city,
             CancellationToken ct) =>
-            QueryApplicationsAsync(ctx, db, status, fromDate, toDate, barangay, city, forcePaged: false, ct))
-            .CacheOutput("UnpagedList");
+            QueryApplicationsAsync(ctx, db, status, fromDate, toDate, barangay, city, forcePaged: defaultPaged, ct))
+            .CacheOutput(listPolicy);
 
         group.MapGet("/paged", (
             HttpContext ctx,
@@ -99,8 +105,8 @@ public static class ApplicationsEndpoints
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryApplicationsAsync(ctx, db, status, fromDate, toDate, barangay: null, city: null, forcePaged: false, ct))
-            .CacheOutput("UnpagedList");
+            QueryApplicationsAsync(ctx, db, status, fromDate, toDate, barangay: null, city: null, forcePaged: defaultPaged, ct))
+            .CacheOutput(listPolicy);
 
         group.MapGet("/{id}", async (string id, SqlConnectionFactory db, CancellationToken ct) =>
         {

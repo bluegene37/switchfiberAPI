@@ -58,12 +58,16 @@ public static class InvoicesEndpoints
 
     public static void MapInvoicesEndpoints(this IEndpointRouteBuilder app)
     {
-        MapInvoiceGroup(app.MapGroup("/api/Invoice").WithTags("Invoice"));
-        MapInvoiceGroup(app.MapGroup("/api/Invoices").WithTags("Invoices"));
+        MapInvoiceGroup(app.MapGroup("/api/Invoice").WithTags("Invoice"), defaultPaged: false);
+        MapInvoiceGroup(app.MapGroup("/api/Invoices").WithTags("Invoices"), defaultPaged: false);
+        MapInvoiceGroup(app.MapGroup("/api/v2/Invoice").WithTags("Invoice v2"), defaultPaged: true);
+        MapInvoiceGroup(app.MapGroup("/api/v2/Invoices").WithTags("Invoices v2"), defaultPaged: true);
     }
 
-    private static void MapInvoiceGroup(RouteGroupBuilder group)
+    private static void MapInvoiceGroup(RouteGroupBuilder group, bool defaultPaged)
     {
+        var listPolicy = defaultPaged ? "PagedList" : "UnpagedList";
+
         group.MapGet("/", (
             HttpContext ctx,
             SqlConnectionFactory db,
@@ -73,8 +77,8 @@ public static class InvoicesEndpoints
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryInvoicesAsync(ctx, db, accountNo, invoiceNo, invoiceStatus, fromDate, toDate, forcePaged: false, ct))
-            .CacheOutput("UnpagedList");
+            QueryInvoicesAsync(ctx, db, accountNo, invoiceNo, invoiceStatus, fromDate, toDate, forcePaged: defaultPaged, ct))
+            .CacheOutput(listPolicy);
 
         group.MapGet("/paged", (
             HttpContext ctx,

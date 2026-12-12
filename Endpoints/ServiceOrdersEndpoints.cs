@@ -108,7 +108,13 @@ public static class ServiceOrdersEndpoints
 
     public static void MapServiceOrdersEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/ServiceOrders").WithTags("ServiceOrders");
+        MapGroup(app.MapGroup("/api/ServiceOrders").WithTags("ServiceOrders"), defaultPaged: false);
+        MapGroup(app.MapGroup("/api/v2/ServiceOrders").WithTags("ServiceOrders v2"), defaultPaged: true);
+    }
+
+    private static void MapGroup(RouteGroupBuilder group, bool defaultPaged)
+    {
+        var listPolicy = defaultPaged ? "PagedList" : "UnpagedList";
 
         group.MapGet("/", (
             HttpContext ctx,
@@ -120,8 +126,8 @@ public static class ServiceOrdersEndpoints
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryServiceOrdersAsync(ctx, db, accountNumber, supportStatus, visitStatus, assignedEmail, fromDate, toDate, forcePaged: false, ct))
-            .CacheOutput("UnpagedList");
+            QueryServiceOrdersAsync(ctx, db, accountNumber, supportStatus, visitStatus, assignedEmail, fromDate, toDate, forcePaged: defaultPaged, ct))
+            .CacheOutput(listPolicy);
 
         group.MapGet("/paged", (
             HttpContext ctx,

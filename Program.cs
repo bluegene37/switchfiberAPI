@@ -57,7 +57,7 @@ builder.Services.AddCors(options =>
                   .AllowCredentials()
                   .AllowAnyHeader()
                   .WithMethods("GET", "HEAD", "OPTIONS")
-                  .WithExposedHeaders("Content-Disposition", "Content-Length", "Content-Type", "X-Total-Count", "X-ReadApi-Source", "X-Elapsed-Ms")
+                  .WithExposedHeaders("Content-Disposition", "Content-Length", "Content-Type", "X-Total-Count", "X-ReadApi-Source", "X-Elapsed-Ms", "X-Api-Version")
                   .SetPreflightMaxAge(TimeSpan.FromMinutes(10));
         }
     });
@@ -70,7 +70,12 @@ var app = builder.Build();
 app.Use(async (context, next) =>
 {
     var sw = Stopwatch.StartNew();
+    var apiVersion = context.Request.Path.StartsWithSegments("/api/v2", StringComparison.OrdinalIgnoreCase)
+        ? "v2"
+        : "v1";
+
     context.Response.Headers["X-ReadApi-Source"] = "SwitchReadApi";
+    context.Response.Headers["X-Api-Version"] = apiVersion;
     context.Response.OnStarting(() =>
     {
         sw.Stop();
@@ -98,19 +103,22 @@ app.UseOutputCache();
 
 if (app.Environment.IsDevelopment() || app.Environment.IsStaging())
 {
-    app.MapOpenApi();
-    app.MapScalarApiReference();
+    app.MapOpenApi("/openapi/{documentName}.json");
+    app.MapOpenApi("/api/v2/openapi/{documentName}.json");
+    app.MapScalarApiReference("/scalar/v1", options => options.WithOpenApiRoutePattern("/openapi/{documentName}.json"));
+    app.MapScalarApiReference("/api/v2/docs", options => options.WithOpenApiRoutePattern("/api/v2/openapi/{documentName}.json"));
 }
 
-app.MapGet("/health", () => Results.Ok(new
+IResult BuildHealthResult(string version) => Results.Ok(new
 {
     status = "healthy",
     service = "SwitchReadApi",
+    apiVersion = version,
     environment = app.Environment.EnvironmentName,
     timestampUtc = DateTime.UtcNow
-})).WithTags("Health");
+});
 
-app.MapGet("/health/db", async (SqlConnectionFactory db, CancellationToken ct) =>
+async Task<IResult> CheckDatabaseHealthAsync(string version, SqlConnectionFactory db, CancellationToken ct)
 {
     var sw = Stopwatch.StartNew();
     try
@@ -122,6 +130,7 @@ app.MapGet("/health/db", async (SqlConnectionFactory db, CancellationToken ct) =
         return Results.Ok(new
         {
             status = "healthy",
+            apiVersion = version,
             database = db.GetSafeDatabaseName(),
             latencyMs = sw.ElapsedMilliseconds
         });
@@ -133,13 +142,22 @@ app.MapGet("/health/db", async (SqlConnectionFactory db, CancellationToken ct) =
             new
             {
                 status = "unhealthy",
+                apiVersion = version,
                 database = db.GetSafeDatabaseName(),
                 latencyMs = sw.ElapsedMilliseconds,
                 error = ex.GetType().Name
             },
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
-}).WithTags("Health");
+}
+
+app.MapGet("/health", () => BuildHealthResult("v1")).WithTags("Health");
+app.MapGet("/api/v2/health", () => BuildHealthResult("v2")).WithTags("Health v2");
+
+app.MapGet("/health/db", (SqlConnectionFactory db, CancellationToken ct) =>
+    CheckDatabaseHealthAsync("v1", db, ct)).WithTags("Health");
+app.MapGet("/api/v2/health/db", (SqlConnectionFactory db, CancellationToken ct) =>
+    CheckDatabaseHealthAsync("v2", db, ct)).WithTags("Health v2");
 
 app.MapPaymentsEndpoints();
 app.MapInvoicesEndpoints();

@@ -54,7 +54,13 @@ public static class DiscountsEndpoints
 
     public static void MapDiscountsEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/Discounts").WithTags("Discounts");
+        MapGroup(app.MapGroup("/api/Discounts").WithTags("Discounts"), defaultPaged: false);
+        MapGroup(app.MapGroup("/api/v2/Discounts").WithTags("Discounts v2"), defaultPaged: true);
+    }
+
+    private static void MapGroup(RouteGroupBuilder group, bool defaultPaged)
+    {
+        var listPolicy = defaultPaged ? "PagedList" : "UnpagedList";
 
         group.MapGet("/", (
             HttpContext ctx,
@@ -64,8 +70,8 @@ public static class DiscountsEndpoints
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryDiscountsAsync(ctx, db, accountNo, discountStatus, fromDate, toDate, forcePaged: false, ct))
-            .CacheOutput("UnpagedList");
+            QueryDiscountsAsync(ctx, db, accountNo, discountStatus, fromDate, toDate, forcePaged: defaultPaged, ct))
+            .CacheOutput(listPolicy);
 
         group.MapGet("/paged", (
             HttpContext ctx,
