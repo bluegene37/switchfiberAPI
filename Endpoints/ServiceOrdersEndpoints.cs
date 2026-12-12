@@ -1,0 +1,177 @@
+using Dapper;
+using Microsoft.AspNetCore.Mvc;
+using SwitchReadApi.Common;
+using SwitchReadApi.Data;
+using SwitchReadApi.Models;
+
+namespace SwitchReadApi.Endpoints;
+
+public static class ServiceOrdersEndpoints
+{
+    private const string TableName = "dbo.ServiceOrders";
+
+    private const string SelectColumns = """
+        id AS Id,
+        createdDate AS CreatedDate,
+        accountNumber AS AccountNumber,
+        DateInstalled AS DateInstalled,
+        FullName AS FullName,
+        ContactNumber AS ContactNumber,
+        EmailAddress AS EmailAddress,
+        Address AS Address,
+        [Plan] AS [Plan],
+        Provider AS Provider,
+        Username AS Username,
+        ConnectionType AS ConnectionType,
+        RouterModemSN AS RouterModemSN,
+        LCP AS Lcp,
+        NAP AS Nap,
+        PORT AS Port,
+        VLAN AS Vlan,
+        SupportStatus AS SupportStatus,
+        Concern AS Concern,
+        connectionRemarks AS ConnectionRemarks,
+        PriorityLevel AS PriorityLevel,
+        VisitStatus AS VisitStatus,
+        VisitBy AS VisitBy,
+        VisitWith AS VisitWith,
+        visitWithOthers AS VisitWithOthers,
+        VisitRemarks AS VisitRemarks,
+        ModifiedBy AS ModifiedBy,
+        ModifiedDate AS ModifiedDate,
+        UserEmail AS UserEmail,
+        Requestedby AS RequestedBy,
+        AssignedEmail AS AssignedEmail,
+        StartTimeStamp AS StartTimestamp,
+        StopTimeStamp AS StopTimestamp,
+        Duration AS Duration,
+        RepairCategory AS RepairCategory,
+        NewRouterModemSN AS NewRouterModemSN,
+        NewLCP AS NewLCP,
+        NewNAP AS NewNAP,
+        NewPort AS NewPORT,
+        NewVLAN AS NewVLAN,
+        RouterModel AS RouterModel,
+        ClientSignature AS ClientSignature,
+        NewPlan AS NewPLAN,
+        SupportRemarks AS SupportRemarks,
+        pulloutRemarks AS PulloutRemarks,
+        PulloutRouterModel AS PulloutRouterModel,
+        PulloutRouterModelSN AS PulloutRouterModelSN,
+        PulloutCPESN AS PulloutCPESN,
+        ItemName AS ItemName,
+        ItemQuantity AS ItemQuantity,
+        ItemName1 AS ItemName1,
+        ItemQuantity1 AS ItemQuantity1,
+        ItemName2 AS ItemName2,
+        ItemQuantity2 AS ItemQuantity2,
+        ItemName3 AS ItemName3,
+        ItemQuantity3 AS ItemQuantity3,
+        ItemName4 AS ItemName4,
+        ItemQuantity4 AS ItemQuantity4,
+        ItemName5 AS ItemName5,
+        ItemQuantity5 AS ItemQuantity5,
+        ItemName6 AS ItemName6,
+        ItemQuantity6 AS ItemQuantity6,
+        ItemName7 AS ItemName7,
+        ItemQuantity7 AS ItemQuantity7,
+        ItemName8 AS ItemName8,
+        ItemQuantity8 AS ItemQuantity8,
+        ItemName9 AS ItemName9,
+        ItemQuantity9 AS ItemQuantity9,
+        ItemName10 AS ItemName10,
+        ItemQuantity10 AS ItemQuantity10,
+        Image1 AS Image1,
+        Image2 AS Image2,
+        Image3 AS Image3,
+        ServiceCharge AS ServiceCharge,
+        Barangay AS Barangay,
+        City AS City,
+        addressCoordinates AS AddressCoordinates,
+        housefrontpicture AS HouseFrontPicture,
+        techModifiedDate AS TechModifiedDate,
+        assignedBy AS AssignedBy,
+        assignedDate AS AssignedDate
+        """;
+
+    private static readonly IReadOnlyDictionary<string, string> SortAllowlist =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["id"] = "id",
+            ["createdDate"] = "createdDate",
+            ["accountNumber"] = "accountNumber",
+            ["fullName"] = "FullName",
+            ["supportStatus"] = "SupportStatus",
+            ["visitStatus"] = "VisitStatus",
+            ["modifiedDate"] = "ModifiedDate"
+        };
+
+    public static void MapServiceOrdersEndpoints(this IEndpointRouteBuilder app)
+    {
+        var group = app.MapGroup("/api/ServiceOrders").WithTags("ServiceOrders");
+
+        group.MapGet("/", (
+            HttpContext ctx,
+            SqlConnectionFactory db,
+            [FromQuery] string? accountNumber,
+            [FromQuery] string? supportStatus,
+            [FromQuery] string? visitStatus,
+            [FromQuery] string? assignedEmail,
+            [FromQuery] DateTime? fromDate,
+            [FromQuery] DateTime? toDate,
+            CancellationToken ct) =>
+            QueryServiceOrdersAsync(ctx, db, accountNumber, supportStatus, visitStatus, assignedEmail, fromDate, toDate, forcePaged: false, ct))
+            .CacheOutput("UnpagedList");
+
+        group.MapGet("/paged", (
+            HttpContext ctx,
+            SqlConnectionFactory db,
+            [FromQuery] string? accountNumber,
+            [FromQuery] string? supportStatus,
+            [FromQuery] string? visitStatus,
+            [FromQuery] string? assignedEmail,
+            [FromQuery] DateTime? fromDate,
+            [FromQuery] DateTime? toDate,
+            CancellationToken ct) =>
+            QueryServiceOrdersAsync(ctx, db, accountNumber, supportStatus, visitStatus, assignedEmail, fromDate, toDate, forcePaged: true, ct))
+            .CacheOutput("PagedList");
+
+        group.MapGet("/{id:int}", async (int id, SqlConnectionFactory db, CancellationToken ct) =>
+        {
+            await using var conn = db.CreateConnection();
+            await conn.OpenAsync(ct);
+
+            var sql = $"SELECT TOP 1 {SelectColumns} FROM {TableName} WHERE id = @Id;";
+            var item = await conn.QueryFirstOrDefaultAsync<ServiceOrderDto>(
+                new CommandDefinition(sql, new { Id = id }, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));
+
+            return item is null ? Results.NotFound() : Results.Ok(item);
+        }).CacheOutput("SingleItem");
+    }
+
+    private static Task<IResult> QueryServiceOrdersAsync(
+        HttpContext ctx,
+        SqlConnectionFactory db,
+        string? accountNumber,
+        string? supportStatus,
+        string? visitStatus,
+        string? assignedEmail,
+        DateTime? fromDate,
+        DateTime? toDate,
+        bool forcePaged,
+        CancellationToken ct)
+    {
+        var paging = PaginationParams.FromQuery(ctx.Request.Query);
+        var filter = new SqlFilterBuilder();
+        filter.AddEquals("accountNumber", "AccountNumber", accountNumber);
+        filter.AddEquals("SupportStatus", "SupportStatus", supportStatus);
+        filter.AddEquals("VisitStatus", "VisitStatus", visitStatus);
+        filter.AddEquals("AssignedEmail", "AssignedEmail", assignedEmail);
+        filter.AddDateRange("createdDate", fromDate, toDate);
+        filter.AddSearch(paging.Search, "accountNumber", "FullName", "Username", "Concern", "ContactNumber");
+
+        var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY id DESC");
+        return ReadQueryExecutor.ExecuteListAsync<ServiceOrderDto>(
+            ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged, ct: ct);
+    }
+}

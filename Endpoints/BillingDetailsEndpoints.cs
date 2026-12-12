@@ -1,0 +1,156 @@
+using Dapper;
+using Microsoft.AspNetCore.Mvc;
+using SwitchReadApi.Common;
+using SwitchReadApi.Data;
+using SwitchReadApi.Models;
+
+namespace SwitchReadApi.Endpoints;
+
+public static class BillingDetailsEndpoints
+{
+    private const string TableName = "dbo.BILLING_DETAILS";
+
+    private const string SelectColumns = """
+        ID AS Id,
+        ACCOUNTNO AS AccountNo,
+        DATEINSTALLED AS DateInstalled,
+        FULLNAME AS FullName,
+        CONTACTNUMBER AS ContactNumber,
+        EMAIL_ADDRESS AS EmailAddress,
+        ADDRESS AS Address,
+        LOCATION AS Location,
+        [PLAN] AS [Plan],
+        PROVIDER AS Provider,
+        ACCOUNTBALANCE AS AccountBalance,
+        BALANCEUPDATEDATE AS BalanceUpdateDate,
+        USERNAME AS Username,
+        CONNECTIONTYPE AS ConnectionType,
+        [ROUTER/MODEMSN] AS RouterModemSn,
+        IP AS Ip,
+        LCP AS Lcp,
+        NAP AS Nap,
+        PORT AS Port,
+        VLAN AS Vlan,
+        LCPNAP AS LcpNap,
+        STATUS AS Status,
+        [GROUP] AS [Group],
+        SPLYNX_ID AS SplynxId,
+        MIKROTIK_ID AS MikrotikId,
+        MODIFIEDBY AS ModifiedBy,
+        MODIFIEDDATE AS ModifiedDate,
+        USEREMAIL AS UserEmail,
+        BILLINGDAY AS BillingDay,
+        BILLINGSTATUS AS BillingStatus,
+        DELIVERYSTATUS AS DeliveryStatus,
+        ROUTERMODEL AS RouterModel,
+        BARANGAY AS Barangay,
+        CITY AS City,
+        REGION AS Region,
+        LCPNAPPORT AS LcpNapPort,
+        USAGETYPE AS UsageType,
+        RENTER AS Renter,
+        ATTACHMENT1 AS Attachment1,
+        ATTACHMENT2 AS Attachment2,
+        ATTACHMENT3 AS Attachment3,
+        REFERREDBY AS ReferredBy,
+        SECONDCONTACTNUMBER AS SecondContactNumber,
+        ADDRESSCOORDINATES AS AddressCoordinates,
+        REFERRERSACCOUNTNUMBER AS ReferrersAccountNumber
+        """;
+
+    private static readonly IReadOnlyDictionary<string, string> SortAllowlist =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["id"] = "ID",
+            ["accountNo"] = "ACCOUNTNO",
+            ["fullName"] = "FULLNAME",
+            ["username"] = "USERNAME",
+            ["status"] = "STATUS",
+            ["billingStatus"] = "BILLINGSTATUS",
+            ["billingDay"] = "BILLINGDAY",
+            ["accountBalance"] = "ACCOUNTBALANCE",
+            ["dateInstalled"] = "DATEINSTALLED"
+        };
+
+    public static void MapBillingDetailsEndpoints(this IEndpointRouteBuilder app)
+    {
+        var group = app.MapGroup("/api/BillingDetails").WithTags("BillingDetails");
+
+        group.MapGet("/", (
+            HttpContext ctx,
+            SqlConnectionFactory db,
+            [FromQuery] string? accountNo,
+            [FromQuery] string? status,
+            [FromQuery] string? billingStatus,
+            [FromQuery] string? username,
+            [FromQuery] string? barangay,
+            [FromQuery] string? plan,
+            CancellationToken ct) =>
+            QueryBillingDetailsAsync(ctx, db, accountNo, status, billingStatus, username, barangay, plan, forcePaged: false, ct))
+            .CacheOutput("UnpagedList");
+
+        group.MapGet("/paged", (
+            HttpContext ctx,
+            SqlConnectionFactory db,
+            [FromQuery] string? accountNo,
+            [FromQuery] string? status,
+            [FromQuery] string? billingStatus,
+            [FromQuery] string? username,
+            [FromQuery] string? barangay,
+            [FromQuery] string? plan,
+            CancellationToken ct) =>
+            QueryBillingDetailsAsync(ctx, db, accountNo, status, billingStatus, username, barangay, plan, forcePaged: true, ct))
+            .CacheOutput("PagedList");
+
+        group.MapGet("/{id:int}", async (int id, SqlConnectionFactory db, CancellationToken ct) =>
+        {
+            await using var conn = db.CreateConnection();
+            await conn.OpenAsync(ct);
+
+            var sql = $"SELECT TOP 1 {SelectColumns} FROM {TableName} WHERE ID = @Id;";
+            var item = await conn.QueryFirstOrDefaultAsync<BillingDetailDto>(
+                new CommandDefinition(sql, new { Id = id }, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));
+
+            return item is null ? Results.NotFound() : Results.Ok(item);
+        }).CacheOutput("SingleItem");
+    }
+
+    private static Task<IResult> QueryBillingDetailsAsync(
+        HttpContext ctx,
+        SqlConnectionFactory db,
+        string? accountNo,
+        string? status,
+        string? billingStatus,
+        string? username,
+        string? barangay,
+        string? plan,
+        bool forcePaged,
+        CancellationToken ct)
+    {
+        var paging = PaginationParams.FromQuery(ctx.Request.Query);
+        var filter = new SqlFilterBuilder();
+        filter.AddEquals("ACCOUNTNO", "AccountNo", accountNo);
+        filter.AddEquals("STATUS", "Status", status);
+        filter.AddEquals("BILLINGSTATUS", "BillingStatus", billingStatus);
+        filter.AddEquals("USERNAME", "Username", username);
+        filter.AddEquals("BARANGAY", "Barangay", barangay);
+        filter.AddEquals("[PLAN]", "Plan", plan);
+        filter.AddSearch(paging.Search, "ACCOUNTNO", "FULLNAME", "USERNAME", "CONTACTNUMBER", "[ROUTER/MODEMSN]");
+
+        var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY ID DESC");
+
+        // Unpaginated GET /api/BillingDetails returns { "billingDetails": [...] } to match App.Api.dll
+        return ReadQueryExecutor.ExecuteListAsync<BillingDetailDto>(
+            ctx,
+            db,
+            SelectColumns,
+            TableName,
+            filter.BuildWhere(),
+            orderBy,
+            filter.Parameters,
+            paging,
+            forcePaged,
+            unpagedWrapper: items => new { billingDetails = items },
+            ct: ct);
+    }
+}

@@ -1,0 +1,156 @@
+using Dapper;
+using Microsoft.AspNetCore.Mvc;
+using SwitchReadApi.Common;
+using SwitchReadApi.Data;
+using SwitchReadApi.Models;
+
+namespace SwitchReadApi.Endpoints;
+
+public static class ApplicationsEndpoints
+{
+    private const string TableName = "dbo.Application";
+
+    private const string SelectColumns = """
+        Id AS Id,
+        [Timestamp] AS DateTime,
+        EmailAddress AS EmailAddress,
+        Region AS Region,
+        City AS City,
+        Barangay AS Barangay,
+        ReferredBy AS ReferredBy,
+        FirstName AS FirstName,
+        MiddleName AS MiddleName,
+        LastName AS LastName,
+        MobileNumber AS MobileNumber,
+        SecondaryMobileNumber AS SecondaryMobileNumber,
+        InstallationAddress AS InstallationAddress,
+        Landmark AS Landmark,
+        DesiredPlan AS DesiredPlan,
+        ProofOfBilling AS ProofOfBilling,
+        GovernmentValidId AS GovernmentValidId,
+        SecondGovernmentValidId AS SecondGovernmentValidId,
+        HouseFrontPicture AS HouseFrontPicture,
+        TermsAndConditionsAgreement AS TermsAndConditionsAgreement,
+        FirstNearestLandmark AS FirstNearestLandmark,
+        SecondNearestLandmark AS SecondNearestLandmark,
+        ApplicablePromo AS ApplicablePromo,
+        DocumentPicture AS DocumentPicture,
+        CAST(N'' AS nvarchar(1)) AS Barangay1,
+        CAST(N'' AS nvarchar(1)) AS Barangay2,
+        CAST(N'' AS nvarchar(1)) AS PictureOfStatementBillingFromOtherProvider,
+        ReferrersAccountNumber AS ReferrersAccountNumber,
+        ApplyingFor AS ApplyingFor,
+        Status AS Status,
+        VisitBy AS VisitBy,
+        VisitWith AS VisitWith,
+        VisitWithOther AS VisitWithOther,
+        Remarks AS Remarks,
+        ModifiedBy AS ModifiedBy,
+        ModifiedDate AS ModifiedDate,
+        UserEmail AS UserEmail,
+        applicationid AS Applicationid
+        """;
+
+    private static readonly IReadOnlyDictionary<string, string> SortAllowlist =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["id"] = "Id",
+            ["applicationid"] = "applicationid",
+            ["status"] = "Status",
+            ["firstName"] = "FirstName",
+            ["lastName"] = "LastName",
+            ["barangay"] = "Barangay",
+            ["city"] = "City",
+            ["dateTime"] = "TRY_CONVERT(datetime2, LEFT([Timestamp], 19))"
+        };
+
+    public static void MapApplicationsEndpoints(this IEndpointRouteBuilder app)
+    {
+        var group = app.MapGroup("/api/Applications").WithTags("Applications");
+
+        group.MapGet("/", (
+            HttpContext ctx,
+            SqlConnectionFactory db,
+            [FromQuery] string? status,
+            [FromQuery] DateTime? fromDate,
+            [FromQuery] DateTime? toDate,
+            [FromQuery] string? barangay,
+            [FromQuery] string? city,
+            CancellationToken ct) =>
+            QueryApplicationsAsync(ctx, db, status, fromDate, toDate, barangay, city, forcePaged: false, ct))
+            .CacheOutput("UnpagedList");
+
+        group.MapGet("/paged", (
+            HttpContext ctx,
+            SqlConnectionFactory db,
+            [FromQuery] string? status,
+            [FromQuery] DateTime? fromDate,
+            [FromQuery] DateTime? toDate,
+            [FromQuery] string? barangay,
+            [FromQuery] string? city,
+            CancellationToken ct) =>
+            QueryApplicationsAsync(ctx, db, status, fromDate, toDate, barangay, city, forcePaged: true, ct))
+            .CacheOutput("PagedList");
+
+        group.MapGet("/filter", (
+            HttpContext ctx,
+            SqlConnectionFactory db,
+            [FromQuery] string? status,
+            [FromQuery] DateTime? fromDate,
+            [FromQuery] DateTime? toDate,
+            CancellationToken ct) =>
+            QueryApplicationsAsync(ctx, db, status, fromDate, toDate, barangay: null, city: null, forcePaged: false, ct))
+            .CacheOutput("UnpagedList");
+
+        group.MapGet("/{id}", async (string id, SqlConnectionFactory db, CancellationToken ct) =>
+        {
+            await using var conn = db.CreateConnection();
+            await conn.OpenAsync(ct);
+
+            var trimmed = id.Trim();
+            var parameters = new DynamicParameters();
+            parameters.Add("ApplicationId", trimmed);
+
+            string whereSql;
+            if (trimmed.Length <= 10 && int.TryParse(trimmed, out var numericId))
+            {
+                parameters.Add("Id", numericId);
+                whereSql = "WHERE Id = @Id OR applicationid = @ApplicationId";
+            }
+            else
+            {
+                whereSql = "WHERE applicationid = @ApplicationId";
+            }
+
+            var sql = $"SELECT TOP 1 {SelectColumns} FROM {TableName} {whereSql};";
+            var item = await conn.QueryFirstOrDefaultAsync<ApplicationDto>(
+                new CommandDefinition(sql, parameters, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));
+
+            return item is null ? Results.NotFound() : Results.Ok(item);
+        }).CacheOutput("SingleItem");
+    }
+
+    private static Task<IResult> QueryApplicationsAsync(
+        HttpContext ctx,
+        SqlConnectionFactory db,
+        string? status,
+        DateTime? fromDate,
+        DateTime? toDate,
+        string? barangay,
+        string? city,
+        bool forcePaged,
+        CancellationToken ct)
+    {
+        var paging = PaginationParams.FromQuery(ctx.Request.Query);
+        var filter = new SqlFilterBuilder();
+        filter.AddEquals("Status", "Status", status);
+        filter.AddEquals("Barangay", "Barangay", barangay);
+        filter.AddEquals("City", "City", city);
+        filter.AddDateRange("TRY_CONVERT(datetime2, LEFT([Timestamp], 19))", fromDate, toDate);
+        filter.AddSearch(paging.Search, "applicationid", "EmailAddress", "FirstName", "LastName", "MobileNumber");
+
+        var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY Id DESC");
+        return ReadQueryExecutor.ExecuteListAsync<ApplicationDto>(
+            ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged, ct: ct);
+    }
+}
