@@ -128,6 +128,9 @@ public static class JobOrdersEndpoints
             ["lastName"] = "LastName"
         };
 
+    private const string WatermarkSql =
+        "SELECT CONCAT(COUNT(*), '|', ISNULL(MAX(Id), 0), '|', ISNULL(CONVERT(varchar(30), MAX(ModifiedDate), 126), ''), '|', ISNULL(CONVERT(varchar(30), MAX(createdDate), 126), ''), '|', ISNULL(CONVERT(varchar(30), MAX(EndTimeStamp), 126), '')) FROM dbo.JobOrder";
+
     public static void MapJobOrdersEndpoints(this IEndpointRouteBuilder app)
     {
         MapGroup(app.MapGroup("/api/JobOrders").WithTags("JobOrders"), defaultPaged: false);
@@ -138,9 +141,10 @@ public static class JobOrdersEndpoints
     {
         var listPolicy = defaultPaged ? "PagedList" : "UnpagedList";
 
-        group.MapGet("/", (
+        var baseGet = group.MapGet("/", (
             HttpContext ctx,
             SqlConnectionFactory db,
+            WatermarkSnapshotCache snapshotCache,
             [FromQuery] string? accountNo,
             [FromQuery] string? applicationId,
             [FromQuery] string? status,
@@ -149,12 +153,17 @@ public static class JobOrdersEndpoints
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, accountNo, applicationId, status, onsiteStatus, assignedEmail, fromDate, toDate, createdBy: null, forcePaged: defaultPaged, ct))
-            .CacheOutput(listPolicy);
+            QueryJobOrdersAsync(ctx, db, snapshotCache, accountNo, applicationId, status, onsiteStatus, assignedEmail, fromDate, toDate, createdBy: null, forcePaged: defaultPaged, ct));
+
+        if (defaultPaged)
+        {
+            baseGet.CacheOutput("PagedList");
+        }
 
         group.MapGet("/paged", (
             HttpContext ctx,
             SqlConnectionFactory db,
+            WatermarkSnapshotCache snapshotCache,
             [FromQuery] string? accountNo,
             [FromQuery] string? applicationId,
             [FromQuery] string? status,
@@ -163,34 +172,37 @@ public static class JobOrdersEndpoints
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, accountNo, applicationId, status, onsiteStatus, assignedEmail, fromDate, toDate, createdBy: null, forcePaged: true, ct))
+            QueryJobOrdersAsync(ctx, db, snapshotCache, accountNo, applicationId, status, onsiteStatus, assignedEmail, fromDate, toDate, createdBy: null, forcePaged: true, ct))
             .CacheOutput("PagedList");
 
         group.MapGet("/status/{status}", (
             string status,
             HttpContext ctx,
             SqlConnectionFactory db,
+            WatermarkSnapshotCache snapshotCache,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, null, null, status, null, null, null, null, null, forcePaged: defaultPaged, ct))
+            QueryJobOrdersAsync(ctx, db, snapshotCache, null, null, status, null, null, null, null, null, forcePaged: defaultPaged, ct))
             .CacheOutput(listPolicy);
 
         group.MapGet("/status-assigned", (
             HttpContext ctx,
             SqlConnectionFactory db,
+            WatermarkSnapshotCache snapshotCache,
             [FromQuery] string? status,
             [FromQuery] string? assignedEmail,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, null, null, status, null, assignedEmail, null, null, null, forcePaged: defaultPaged, ct))
+            QueryJobOrdersAsync(ctx, db, snapshotCache, null, null, status, null, assignedEmail, null, null, null, forcePaged: defaultPaged, ct))
             .CacheOutput(listPolicy);
 
         group.MapGet("/status-date", (
             HttpContext ctx,
             SqlConnectionFactory db,
+            WatermarkSnapshotCache snapshotCache,
             [FromQuery] string? status,
             [FromQuery] DateTime? dateFrom,
             [FromQuery] DateTime? dateTo,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, null, null, status, null, null, dateFrom, dateTo, null, forcePaged: defaultPaged, ct))
+            QueryJobOrdersAsync(ctx, db, snapshotCache, null, null, status, null, null, dateFrom, dateTo, null, forcePaged: defaultPaged, ct))
             .CacheOutput(listPolicy);
 
         group.MapGet("/applicationid/{applicationId}", (
@@ -198,8 +210,9 @@ public static class JobOrdersEndpoints
             [FromQuery] int? createdBy,
             HttpContext ctx,
             SqlConnectionFactory db,
+            WatermarkSnapshotCache snapshotCache,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, null, applicationId, null, null, null, null, null, createdBy, forcePaged: defaultPaged, ct))
+            QueryJobOrdersAsync(ctx, db, snapshotCache, null, applicationId, null, null, null, null, null, createdBy, forcePaged: defaultPaged, ct))
             .CacheOutput(listPolicy);
 
         group.MapGet("/{id:int}", async (int id, SqlConnectionFactory db, CancellationToken ct) =>
@@ -218,6 +231,7 @@ public static class JobOrdersEndpoints
     private static Task<IResult> QueryJobOrdersAsync(
         HttpContext ctx,
         SqlConnectionFactory db,
+        WatermarkSnapshotCache snapshotCache,
         string? accountNo,
         string? applicationId,
         string? status,
@@ -242,6 +256,7 @@ public static class JobOrdersEndpoints
 
         var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY Id DESC");
         return ReadQueryExecutor.ExecuteListAsync<JobOrderDto>(
-            ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged, ct: ct);
+            ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged,
+            snapshotCache: snapshotCache, cacheKey: "JobOrders", watermarkSql: WatermarkSql, ct: ct);
     }
 }

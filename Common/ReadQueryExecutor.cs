@@ -6,7 +6,7 @@ namespace SwitchReadApi.Common;
 public static class ReadQueryExecutor
 {
     /// <summary>
-    /// Executes either a single-round-trip COUNT + OFFSET/FETCH paged query or a full list query.
+    /// Executes a paged query, a filtered query, or a watermark-validated snapshot read.
     /// </summary>
     public static async Task<IResult> ExecuteListAsync<T>(
         HttpContext httpContext,
@@ -19,8 +19,24 @@ public static class ReadQueryExecutor
         PaginationParams paging,
         bool forcePaged = false,
         Func<IReadOnlyList<T>, object>? unpagedWrapper = null,
+        WatermarkSnapshotCache? snapshotCache = null,
+        string? cacheKey = null,
+        string? watermarkSql = null,
         CancellationToken ct = default)
     {
+        if (!forcePaged &&
+            !paging.IsPagedRequested &&
+            string.IsNullOrEmpty(whereSql) &&
+            paging.SortBy is null &&
+            snapshotCache is not null &&
+            cacheKey is not null &&
+            watermarkSql is not null)
+        {
+            var fullSql = $"SELECT {selectColumnsSql} FROM {tableNameSql} {orderBySql};";
+            return await snapshotCache.ExecuteSnapshotAsync<T>(
+                httpContext, db, cacheKey, watermarkSql, fullSql, paging.Fresh, unpagedWrapper, ct);
+        }
+
         await using var conn = db.CreateConnection();
         await conn.OpenAsync(ct);
 

@@ -6,7 +6,12 @@ Isolated, read-only **.NET 10 Minimal API + Dapper** companion service optimizin
 - **Read-only isolation:** Connects with `ApplicationIntent=ReadOnly` and runs pure parameterized `SELECT` queries via Dapper. Never mutates existing tables or interferes with `C:\inetpub\wwwroot\SwitchService`.
 - **Single-round-trip pagination:** Requests with `?page=`, `?pageNumber=`, `?pageSize=`, or `/paged` execute `COUNT(*)` + `OFFSET ... FETCH` in one `QueryMultipleAsync` round-trip.
 - **Drop-in compatibility:** Unpaginated `GET /api/{Resource}` preserves the exact response shapes and JSON property casing of `App.Api.dll` (including `{ "billingDetails": [...] }` on unpaginated `GET /api/BillingDetails`).
-- **Output Caching + Compression:** Uses ASP.NET Core `OutputCache` (30s unpaged / 15s paged / 15s single item; bypass with `?fresh=true` or `Cache-Control: no-cache`) and Brotli/Gzip compression.
+- **Output Caching + Compression + Watermark Snapshots:**
+  - `/api/v2/*` and paged routes use ASP.NET Core `OutputCache` (15s TTL, bypass with `?fresh=true` or `Cache-Control: no-cache`) and Brotli/Gzip compression.
+  - Unpaginated v1 collection routes (`/api/Payments`, `/api/Invoice`, `/api/ServiceOrders`, `/api/Discounts`, `/api/BillingDetails`, `/api/JobOrders`, `/api/Applications`) use `WatermarkSnapshotCache`: pre-compressed gzip JSON validated on every request against a fast SQL watermark (`COUNT`, `MAX(Id)`, `MAX(ModifiedDate)`/totals), so any write immediately invalidates the snapshot while repeat reads stay fast (`X-Cache-Status: WATERMARK-HIT`).
+- **IIS v1 Read Acceleration & Instant Rollback:**
+  - Server-level `globalRules` (`SwitchApiV1_Staging_ReadAccel`, `SwitchApiV1_Prod_ReadAccel`) route ONLY `GET`/`HEAD` requests for those 7 exact v1 collection URLs to `SwitchReadApi`. All writes (`POST`/`PUT`/`PATCH`/`DELETE`), `OPTIONS` CORS preflights, sub-routes, and other endpoints remain on `App.Api.dll`.
+  - To revert v1 back to `App.Api.dll` at any time without downtime: remove or disable `SwitchApiV1_Staging_ReadAccel` / `SwitchApiV1_Prod_ReadAccel` in IIS URL Rewrite (`applicationHost.config`).
 
 ## Live HTTPS Endpoints (`/api/v2/*` — Paged by Default)
 Mounted via IIS server-level `globalRules` + ARR proxy on your existing HTTPS domains (no extra DNS or `SwitchService\web.config` edits needed):

@@ -106,6 +106,9 @@ public static class ServiceOrdersEndpoints
             ["modifiedDate"] = "ModifiedDate"
         };
 
+    private const string WatermarkSql =
+        "SELECT CONCAT(COUNT(*), '|', ISNULL(MAX(id), 0), '|', ISNULL(CONVERT(varchar(30), MAX(ModifiedDate), 126), ''), '|', ISNULL(CONVERT(varchar(30), MAX(techModifiedDate), 126), ''), '|', ISNULL(CONVERT(varchar(30), MAX(assignedDate), 126), '')) FROM dbo.ServiceOrders";
+
     public static void MapServiceOrdersEndpoints(this IEndpointRouteBuilder app)
     {
         MapGroup(app.MapGroup("/api/ServiceOrders").WithTags("ServiceOrders"), defaultPaged: false);
@@ -114,11 +117,10 @@ public static class ServiceOrdersEndpoints
 
     private static void MapGroup(RouteGroupBuilder group, bool defaultPaged)
     {
-        var listPolicy = defaultPaged ? "PagedList" : "UnpagedList";
-
-        group.MapGet("/", (
+        var baseGet = group.MapGet("/", (
             HttpContext ctx,
             SqlConnectionFactory db,
+            WatermarkSnapshotCache snapshotCache,
             [FromQuery] string? accountNumber,
             [FromQuery] string? supportStatus,
             [FromQuery] string? visitStatus,
@@ -126,12 +128,17 @@ public static class ServiceOrdersEndpoints
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryServiceOrdersAsync(ctx, db, accountNumber, supportStatus, visitStatus, assignedEmail, fromDate, toDate, forcePaged: defaultPaged, ct))
-            .CacheOutput(listPolicy);
+            QueryServiceOrdersAsync(ctx, db, snapshotCache, accountNumber, supportStatus, visitStatus, assignedEmail, fromDate, toDate, forcePaged: defaultPaged, ct));
+
+        if (defaultPaged)
+        {
+            baseGet.CacheOutput("PagedList");
+        }
 
         group.MapGet("/paged", (
             HttpContext ctx,
             SqlConnectionFactory db,
+            WatermarkSnapshotCache snapshotCache,
             [FromQuery] string? accountNumber,
             [FromQuery] string? supportStatus,
             [FromQuery] string? visitStatus,
@@ -139,7 +146,7 @@ public static class ServiceOrdersEndpoints
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryServiceOrdersAsync(ctx, db, accountNumber, supportStatus, visitStatus, assignedEmail, fromDate, toDate, forcePaged: true, ct))
+            QueryServiceOrdersAsync(ctx, db, snapshotCache, accountNumber, supportStatus, visitStatus, assignedEmail, fromDate, toDate, forcePaged: true, ct))
             .CacheOutput("PagedList");
 
         group.MapGet("/{id:int}", async (int id, SqlConnectionFactory db, CancellationToken ct) =>
@@ -158,6 +165,7 @@ public static class ServiceOrdersEndpoints
     private static Task<IResult> QueryServiceOrdersAsync(
         HttpContext ctx,
         SqlConnectionFactory db,
+        WatermarkSnapshotCache snapshotCache,
         string? accountNumber,
         string? supportStatus,
         string? visitStatus,
@@ -178,6 +186,7 @@ public static class ServiceOrdersEndpoints
 
         var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY id DESC");
         return ReadQueryExecutor.ExecuteListAsync<ServiceOrderDto>(
-            ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged, ct: ct);
+            ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged,
+            snapshotCache: snapshotCache, cacheKey: "ServiceOrders", watermarkSql: WatermarkSql, ct: ct);
     }
 }

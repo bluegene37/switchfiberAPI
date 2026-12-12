@@ -17,6 +17,7 @@ builder.Services.Configure<CachingOptions>(builder.Configuration.GetSection(Cach
 builder.Services.Configure<CorsOptions>(builder.Configuration.GetSection(CorsOptions.SectionName));
 
 builder.Services.AddSingleton<SqlConnectionFactory>();
+builder.Services.AddSingleton<WatermarkSnapshotCache>();
 
 builder.Services.ConfigureHttpJsonOptions(options =>
 {
@@ -57,7 +58,7 @@ builder.Services.AddCors(options =>
                   .AllowCredentials()
                   .AllowAnyHeader()
                   .WithMethods("GET", "HEAD", "OPTIONS")
-                  .WithExposedHeaders("Content-Disposition", "Content-Length", "Content-Type", "X-Total-Count", "X-ReadApi-Source", "X-Elapsed-Ms", "X-Api-Version")
+                  .WithExposedHeaders("Content-Disposition", "Content-Length", "Content-Type", "X-Total-Count", "X-ReadApi-Source", "X-Elapsed-Ms", "X-Api-Version", "X-Cache-Status")
                   .SetPreflightMaxAge(TimeSpan.FromMinutes(10));
         }
     });

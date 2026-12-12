@@ -72,6 +72,9 @@ public static class BillingDetailsEndpoints
             ["dateInstalled"] = "DATEINSTALLED"
         };
 
+    private const string WatermarkSql =
+        "SELECT CONCAT(COUNT(*), '|', ISNULL(MAX(ID), 0), '|', ISNULL(CAST(CAST(MAX(RowVersion) AS bigint) AS varchar(30)), ''), '|', ISNULL(CONVERT(varchar(30), MAX(MODIFIEDDATE), 126), '')) FROM dbo.BILLING_DETAILS";
+
     public static void MapBillingDetailsEndpoints(this IEndpointRouteBuilder app)
     {
         MapGroup(app.MapGroup("/api/BillingDetails").WithTags("BillingDetails"), defaultPaged: false);
@@ -80,11 +83,10 @@ public static class BillingDetailsEndpoints
 
     private static void MapGroup(RouteGroupBuilder group, bool defaultPaged)
     {
-        var listPolicy = defaultPaged ? "PagedList" : "UnpagedList";
-
-        group.MapGet("/", (
+        var baseGet = group.MapGet("/", (
             HttpContext ctx,
             SqlConnectionFactory db,
+            WatermarkSnapshotCache snapshotCache,
             [FromQuery] string? accountNo,
             [FromQuery] string? status,
             [FromQuery] string? billingStatus,
@@ -92,12 +94,17 @@ public static class BillingDetailsEndpoints
             [FromQuery] string? barangay,
             [FromQuery] string? plan,
             CancellationToken ct) =>
-            QueryBillingDetailsAsync(ctx, db, accountNo, status, billingStatus, username, barangay, plan, forcePaged: defaultPaged, ct))
-            .CacheOutput(listPolicy);
+            QueryBillingDetailsAsync(ctx, db, snapshotCache, accountNo, status, billingStatus, username, barangay, plan, forcePaged: defaultPaged, ct));
+
+        if (defaultPaged)
+        {
+            baseGet.CacheOutput("PagedList");
+        }
 
         group.MapGet("/paged", (
             HttpContext ctx,
             SqlConnectionFactory db,
+            WatermarkSnapshotCache snapshotCache,
             [FromQuery] string? accountNo,
             [FromQuery] string? status,
             [FromQuery] string? billingStatus,
@@ -105,7 +112,7 @@ public static class BillingDetailsEndpoints
             [FromQuery] string? barangay,
             [FromQuery] string? plan,
             CancellationToken ct) =>
-            QueryBillingDetailsAsync(ctx, db, accountNo, status, billingStatus, username, barangay, plan, forcePaged: true, ct))
+            QueryBillingDetailsAsync(ctx, db, snapshotCache, accountNo, status, billingStatus, username, barangay, plan, forcePaged: true, ct))
             .CacheOutput("PagedList");
 
         group.MapGet("/{id:int}", async (int id, SqlConnectionFactory db, CancellationToken ct) =>
@@ -124,6 +131,7 @@ public static class BillingDetailsEndpoints
     private static Task<IResult> QueryBillingDetailsAsync(
         HttpContext ctx,
         SqlConnectionFactory db,
+        WatermarkSnapshotCache snapshotCache,
         string? accountNo,
         string? status,
         string? billingStatus,
@@ -157,6 +165,9 @@ public static class BillingDetailsEndpoints
             paging,
             forcePaged,
             unpagedWrapper: items => new { billingDetails = items },
+            snapshotCache: snapshotCache,
+            cacheKey: "BillingDetails",
+            watermarkSql: WatermarkSql,
             ct: ct);
     }
 }

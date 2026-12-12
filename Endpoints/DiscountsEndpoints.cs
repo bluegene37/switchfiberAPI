@@ -52,6 +52,9 @@ public static class DiscountsEndpoints
             ["usedDate"] = "UsedDate"
         };
 
+    private const string WatermarkSql =
+        "SELECT CONCAT(COUNT(*), '|', ISNULL(MAX(id), 0), '|', ISNULL(CONVERT(varchar(30), MAX(ModifiedDate), 126), ''), '|', ISNULL(CONVERT(varchar(30), MAX(UsedDate), 126), ''), '|', ISNULL(CONVERT(varchar(30), MAX(processdate), 126), '')) FROM dbo.Discounts";
+
     public static void MapDiscountsEndpoints(this IEndpointRouteBuilder app)
     {
         MapGroup(app.MapGroup("/api/Discounts").WithTags("Discounts"), defaultPaged: false);
@@ -60,28 +63,32 @@ public static class DiscountsEndpoints
 
     private static void MapGroup(RouteGroupBuilder group, bool defaultPaged)
     {
-        var listPolicy = defaultPaged ? "PagedList" : "UnpagedList";
-
-        group.MapGet("/", (
+        var baseGet = group.MapGet("/", (
             HttpContext ctx,
             SqlConnectionFactory db,
+            WatermarkSnapshotCache snapshotCache,
             [FromQuery] string? accountNo,
             [FromQuery] string? discountStatus,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryDiscountsAsync(ctx, db, accountNo, discountStatus, fromDate, toDate, forcePaged: defaultPaged, ct))
-            .CacheOutput(listPolicy);
+            QueryDiscountsAsync(ctx, db, snapshotCache, accountNo, discountStatus, fromDate, toDate, forcePaged: defaultPaged, ct));
+
+        if (defaultPaged)
+        {
+            baseGet.CacheOutput("PagedList");
+        }
 
         group.MapGet("/paged", (
             HttpContext ctx,
             SqlConnectionFactory db,
+            WatermarkSnapshotCache snapshotCache,
             [FromQuery] string? accountNo,
             [FromQuery] string? discountStatus,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryDiscountsAsync(ctx, db, accountNo, discountStatus, fromDate, toDate, forcePaged: true, ct))
+            QueryDiscountsAsync(ctx, db, snapshotCache, accountNo, discountStatus, fromDate, toDate, forcePaged: true, ct))
             .CacheOutput("PagedList");
 
         group.MapGet("/{id:int}", async (int id, SqlConnectionFactory db, CancellationToken ct) =>
@@ -100,6 +107,7 @@ public static class DiscountsEndpoints
     private static Task<IResult> QueryDiscountsAsync(
         HttpContext ctx,
         SqlConnectionFactory db,
+        WatermarkSnapshotCache snapshotCache,
         string? accountNo,
         string? discountStatus,
         DateTime? fromDate,
@@ -116,6 +124,7 @@ public static class DiscountsEndpoints
 
         var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY id DESC");
         return ReadQueryExecutor.ExecuteListAsync<DiscountDto>(
-            ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged, ct: ct);
+            ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged,
+            snapshotCache: snapshotCache, cacheKey: "Discounts", watermarkSql: WatermarkSql, ct: ct);
     }
 }

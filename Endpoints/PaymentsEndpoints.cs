@@ -52,6 +52,9 @@ public static class PaymentsEndpoints
             ["paymentMethod"] = "PaymentMethod"
         };
 
+    private const string WatermarkSql =
+        "SELECT CONCAT(COUNT(*), '|', ISNULL(MAX(id), 0), '|', ISNULL(CONVERT(varchar(30), MAX(ModifiedDate), 126), ''), '|', ISNULL(CONVERT(varchar(30), MAX(DateProcessed), 126), ''), '|', ISNULL(CAST(SUM(ISNULL(ReceivedPayment, 0)) AS varchar(40)), '')) FROM dbo.Payments";
+
     public static void MapPaymentsEndpoints(this IEndpointRouteBuilder app)
     {
         MapGroup(app.MapGroup("/api/Payments").WithTags("Payments"), defaultPaged: false);
@@ -62,28 +65,34 @@ public static class PaymentsEndpoints
     {
         var listPolicy = defaultPaged ? "PagedList" : "UnpagedList";
 
-        group.MapGet("/", (
+        var baseGet = group.MapGet("/", (
             HttpContext ctx,
             SqlConnectionFactory db,
+            WatermarkSnapshotCache snapshotCache,
             [FromQuery] string? accountNo,
             [FromQuery] string? status,
             [FromQuery] string? paymentMethod,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryPaymentsAsync(ctx, db, accountNo, status, paymentMethod, fromDate, toDate, forcePaged: defaultPaged, ct))
-            .CacheOutput(listPolicy);
+            QueryPaymentsAsync(ctx, db, snapshotCache, accountNo, status, paymentMethod, fromDate, toDate, forcePaged: defaultPaged, ct));
+
+        if (defaultPaged)
+        {
+            baseGet.CacheOutput("PagedList");
+        }
 
         group.MapGet("/paged", (
             HttpContext ctx,
             SqlConnectionFactory db,
+            WatermarkSnapshotCache snapshotCache,
             [FromQuery] string? accountNo,
             [FromQuery] string? status,
             [FromQuery] string? paymentMethod,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryPaymentsAsync(ctx, db, accountNo, status, paymentMethod, fromDate, toDate, forcePaged: true, ct))
+            QueryPaymentsAsync(ctx, db, snapshotCache, accountNo, status, paymentMethod, fromDate, toDate, forcePaged: true, ct))
             .CacheOutput("PagedList");
 
         group.MapGet("/search", async (
@@ -149,6 +158,7 @@ public static class PaymentsEndpoints
     private static Task<IResult> QueryPaymentsAsync(
         HttpContext ctx,
         SqlConnectionFactory db,
+        WatermarkSnapshotCache snapshotCache,
         string? accountNo,
         string? status,
         string? paymentMethod,
@@ -167,6 +177,7 @@ public static class PaymentsEndpoints
 
         var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY id DESC");
         return ReadQueryExecutor.ExecuteListAsync<PaymentDto>(
-            ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged, ct: ct);
+            ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged,
+            snapshotCache: snapshotCache, cacheKey: "Payments", watermarkSql: WatermarkSql, ct: ct);
     }
 }

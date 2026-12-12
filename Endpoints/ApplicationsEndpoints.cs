@@ -64,6 +64,9 @@ public static class ApplicationsEndpoints
             ["dateTime"] = "TRY_CONVERT(datetime2, LEFT([Timestamp], 19))"
         };
 
+    private const string WatermarkSql =
+        "SELECT CONCAT(COUNT(*), '|', ISNULL(MAX(Id), 0), '|', ISNULL(MAX(ModifiedDate), N''), '|', ISNULL(MAX([Timestamp]), N'')) FROM dbo.Application";
+
     public static void MapApplicationsEndpoints(this IEndpointRouteBuilder app)
     {
         MapGroup(app.MapGroup("/api/Applications").WithTags("Applications"), defaultPaged: false);
@@ -74,38 +77,45 @@ public static class ApplicationsEndpoints
     {
         var listPolicy = defaultPaged ? "PagedList" : "UnpagedList";
 
-        group.MapGet("/", (
+        var baseGet = group.MapGet("/", (
             HttpContext ctx,
             SqlConnectionFactory db,
+            WatermarkSnapshotCache snapshotCache,
             [FromQuery] string? status,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             [FromQuery] string? barangay,
             [FromQuery] string? city,
             CancellationToken ct) =>
-            QueryApplicationsAsync(ctx, db, status, fromDate, toDate, barangay, city, forcePaged: defaultPaged, ct))
-            .CacheOutput(listPolicy);
+            QueryApplicationsAsync(ctx, db, snapshotCache, status, fromDate, toDate, barangay, city, forcePaged: defaultPaged, ct));
+
+        if (defaultPaged)
+        {
+            baseGet.CacheOutput("PagedList");
+        }
 
         group.MapGet("/paged", (
             HttpContext ctx,
             SqlConnectionFactory db,
+            WatermarkSnapshotCache snapshotCache,
             [FromQuery] string? status,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             [FromQuery] string? barangay,
             [FromQuery] string? city,
             CancellationToken ct) =>
-            QueryApplicationsAsync(ctx, db, status, fromDate, toDate, barangay, city, forcePaged: true, ct))
+            QueryApplicationsAsync(ctx, db, snapshotCache, status, fromDate, toDate, barangay, city, forcePaged: true, ct))
             .CacheOutput("PagedList");
 
         group.MapGet("/filter", (
             HttpContext ctx,
             SqlConnectionFactory db,
+            WatermarkSnapshotCache snapshotCache,
             [FromQuery] string? status,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryApplicationsAsync(ctx, db, status, fromDate, toDate, barangay: null, city: null, forcePaged: defaultPaged, ct))
+            QueryApplicationsAsync(ctx, db, snapshotCache, status, fromDate, toDate, barangay: null, city: null, forcePaged: defaultPaged, ct))
             .CacheOutput(listPolicy);
 
         group.MapGet("/{id}", async (string id, SqlConnectionFactory db, CancellationToken ct) =>
@@ -139,6 +149,7 @@ public static class ApplicationsEndpoints
     private static Task<IResult> QueryApplicationsAsync(
         HttpContext ctx,
         SqlConnectionFactory db,
+        WatermarkSnapshotCache snapshotCache,
         string? status,
         DateTime? fromDate,
         DateTime? toDate,
@@ -157,6 +168,7 @@ public static class ApplicationsEndpoints
 
         var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY Id DESC");
         return ReadQueryExecutor.ExecuteListAsync<ApplicationDto>(
-            ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged, ct: ct);
+            ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged,
+            snapshotCache: snapshotCache, cacheKey: "Applications", watermarkSql: WatermarkSql, ct: ct);
     }
 }

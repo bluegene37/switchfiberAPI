@@ -56,6 +56,9 @@ public static class InvoicesEndpoints
             ["fullName"] = "FullName"
         };
 
+    private const string WatermarkSql =
+        "SELECT CONCAT(COUNT(*), '|', ISNULL(MAX(Id), 0), '|', ISNULL(CONVERT(varchar(30), MAX(ModifiedDate), 126), ''), '|', ISNULL(CAST(MAX(RowVersion) AS varchar(30)), ''), '|', ISNULL(CAST(SUM(ISNULL(ReceivedPayment, 0)) AS varchar(40)), '')) FROM dbo.Invoices";
+
     public static void MapInvoicesEndpoints(this IEndpointRouteBuilder app)
     {
         MapInvoiceGroup(app.MapGroup("/api/Invoice").WithTags("Invoice"), defaultPaged: false);
@@ -66,30 +69,34 @@ public static class InvoicesEndpoints
 
     private static void MapInvoiceGroup(RouteGroupBuilder group, bool defaultPaged)
     {
-        var listPolicy = defaultPaged ? "PagedList" : "UnpagedList";
-
-        group.MapGet("/", (
+        var baseGet = group.MapGet("/", (
             HttpContext ctx,
             SqlConnectionFactory db,
+            WatermarkSnapshotCache snapshotCache,
             [FromQuery] string? accountNo,
             [FromQuery] string? invoiceNo,
             [FromQuery] string? invoiceStatus,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryInvoicesAsync(ctx, db, accountNo, invoiceNo, invoiceStatus, fromDate, toDate, forcePaged: defaultPaged, ct))
-            .CacheOutput(listPolicy);
+            QueryInvoicesAsync(ctx, db, snapshotCache, accountNo, invoiceNo, invoiceStatus, fromDate, toDate, forcePaged: defaultPaged, ct));
+
+        if (defaultPaged)
+        {
+            baseGet.CacheOutput("PagedList");
+        }
 
         group.MapGet("/paged", (
             HttpContext ctx,
             SqlConnectionFactory db,
+            WatermarkSnapshotCache snapshotCache,
             [FromQuery] string? accountNo,
             [FromQuery] string? invoiceNo,
             [FromQuery] string? invoiceStatus,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryInvoicesAsync(ctx, db, accountNo, invoiceNo, invoiceStatus, fromDate, toDate, forcePaged: true, ct))
+            QueryInvoicesAsync(ctx, db, snapshotCache, accountNo, invoiceNo, invoiceStatus, fromDate, toDate, forcePaged: true, ct))
             .CacheOutput("PagedList");
 
         group.MapGet("/{id:int}", async (int id, SqlConnectionFactory db, CancellationToken ct) =>
@@ -108,6 +115,7 @@ public static class InvoicesEndpoints
     private static Task<IResult> QueryInvoicesAsync(
         HttpContext ctx,
         SqlConnectionFactory db,
+        WatermarkSnapshotCache snapshotCache,
         string? accountNo,
         string? invoiceNo,
         string? invoiceStatus,
@@ -126,6 +134,7 @@ public static class InvoicesEndpoints
 
         var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY Id DESC");
         return ReadQueryExecutor.ExecuteListAsync<InvoiceDto>(
-            ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged, ct: ct);
+            ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged,
+            snapshotCache: snapshotCache, cacheKey: "Invoices", watermarkSql: WatermarkSql, ct: ct);
     }
 }
