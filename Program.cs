@@ -102,13 +102,11 @@ app.UseCors("SwitchCors");
 app.UseResponseCompression();
 app.UseOutputCache();
 
-if (app.Environment.IsDevelopment() || app.Environment.IsStaging())
-{
-    app.MapOpenApi("/openapi/{documentName}.json");
-    app.MapOpenApi("/api/v2/openapi/{documentName}.json");
-    app.MapScalarApiReference("/scalar/v1", options => options.WithOpenApiRoutePattern("/openapi/{documentName}.json"));
-    app.MapScalarApiReference("/api/v2/docs", options => options.WithOpenApiRoutePattern("/api/v2/openapi/{documentName}.json"));
-}
+app.MapOpenApi("/openapi/{documentName}.json");
+app.MapOpenApi("/api/v2/openapi/{documentName}.json");
+app.MapScalarApiReference("/scalar/v1", options => options.WithOpenApiRoutePattern("/openapi/{documentName}.json"));
+app.MapScalarApiReference("/scalar/v2", options => options.WithOpenApiRoutePattern("/api/v2/openapi/{documentName}.json"));
+app.MapScalarApiReference("/api/v2/docs", options => options.WithOpenApiRoutePattern("/api/v2/openapi/{documentName}.json"));
 
 IResult BuildHealthResult(string version) => Results.Ok(new
 {

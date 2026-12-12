@@ -17,7 +17,8 @@ Isolated, read-only **.NET 10 Minimal API + Dapper** companion service optimizin
 Mounted via IIS server-level `globalRules` + ARR proxy on your existing HTTPS domains (no extra DNS or `SwitchService\web.config` edits needed):
 - **Production Base URL:** `https://api.switchfiber.ph/api/v2` (`X-Api-Version: v2`)
 - **Staging Base URL:** `https://staging-api.switchfiber.ph/api/v2` (`X-Api-Version: v2`)
-- **Staging API Docs (Scalar):** `https://staging-api.switchfiber.ph/api/v2/docs` (`/api/v2/openapi/v1.json`)
+- **Production Scalar v2 Docs:** `https://api.switchfiber.ph/scalar/v2` / `https://api.switchfiber.ph/api/v2/docs` (or `https://103.249.198.50:8090/scalar/v2`)
+- **Staging Scalar v2 Docs:** `https://staging-api.switchfiber.ph/scalar/v2` / `https://staging-api.switchfiber.ph/api/v2/docs` (OpenAPI spec: `/api/v2/openapi/v1.json`)
 
 Every `/api/v2/*` list/filter endpoint returns a paged envelope by default (`pageNumber=1`, `pageSize=50` unless overridden):
 ```json
