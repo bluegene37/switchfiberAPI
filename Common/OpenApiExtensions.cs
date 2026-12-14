@@ -46,6 +46,7 @@ public sealed class ServiceOrderWriteRequest
     public bool? DeleteImage1 { get; set; }
     public bool? DeleteImage2 { get; set; }
     public bool? DeleteImage3 { get; set; }
+    public bool? DeleteImage4 { get; set; }
     public bool? DeleteHouseFrontPicture { get; set; }
 }
 
@@ -112,6 +113,7 @@ public static class OpenApiExtensions
         "deleteImage1",
         "deleteImage2",
         "deleteImage3",
+        "deleteImage4",
         "deleteHouseFrontPicture"
     ];
 
@@ -121,6 +123,7 @@ public static class OpenApiExtensions
         "Image1",
         "Image2",
         "Image3",
+        "Image4",
         "HouseFrontPicture"
     ];
 

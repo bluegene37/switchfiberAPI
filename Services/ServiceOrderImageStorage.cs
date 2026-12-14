@@ -23,6 +23,7 @@ public sealed record ServiceOrderImagesResponse(
     ServiceOrderImageSlotPayload? Image1,
     ServiceOrderImageSlotPayload? Image2,
     ServiceOrderImageSlotPayload? Image3,
+    ServiceOrderImageSlotPayload? Image4,
     ServiceOrderImageSlotPayload? HouseFrontPicture);
 
 public sealed class ServiceOrderImageStorage
@@ -53,6 +54,12 @@ public sealed class ServiceOrderImageStorage
             JsonFieldName: "image3",
             FileAliases: ["Image3", "image3", "image_3", "image3File"],
             DeleteAliases: ["deleteImage3", "delete_image3", "delete_image_3"]),
+        new(
+            SlotName: "Image4",
+            DbColumnName: "Image4",
+            JsonFieldName: "image4",
+            FileAliases: ["Image4", "image4", "image_4", "image4File"],
+            DeleteAliases: ["deleteImage4", "delete_image4", "delete_image_4"]),
         new(
             SlotName: "HouseFrontPicture",
             DbColumnName: "housefrontpicture",

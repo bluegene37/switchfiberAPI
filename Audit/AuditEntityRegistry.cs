@@ -41,7 +41,7 @@ public static class AuditEntityRegistry
     private static readonly HashSet<string> ServiceOrderTechColumns = new(StringComparer.OrdinalIgnoreCase)
     {
         "techModifiedDate", "VisitStatus", "VisitBy", "VisitWith", "VisitRemarks",
-        "StartTimeStamp", "StopTimeStamp", "ClientSignature", "Image1", "Image2", "Image3",
+        "StartTimeStamp", "StopTimeStamp", "ClientSignature", "Image1", "Image2", "Image3", "Image4",
         "PulloutRouterModel", "PulloutRouterModelSN", "PulloutCPESN"
     };
 

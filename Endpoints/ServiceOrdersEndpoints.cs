@@ -87,6 +87,7 @@ public static partial class ServiceOrdersEndpoints
         Image1 AS Image1,
         Image2 AS Image2,
         Image3 AS Image3,
+        Image4 AS Image4,
         ServiceCharge AS ServiceCharge,
         Barangay AS Barangay,
         City AS City,

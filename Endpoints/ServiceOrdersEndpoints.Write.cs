@@ -199,6 +199,7 @@ public static partial class ServiceOrdersEndpoints
                     Image1,
                     Image2,
                     Image3,
+                    Image4,
                     housefrontpicture AS HouseFrontPicture
                 FROM {TableName}
                 WHERE id = @Id;
@@ -216,9 +217,10 @@ public static partial class ServiceOrdersEndpoints
             var img1Task = imageStorage.ReadSlotAsync(row.Image1, ct);
             var img2Task = imageStorage.ReadSlotAsync(row.Image2, ct);
             var img3Task = imageStorage.ReadSlotAsync(row.Image3, ct);
+            var img4Task = imageStorage.ReadSlotAsync(row.Image4, ct);
             var houseTask = imageStorage.ReadSlotAsync(row.HouseFrontPicture, ct);
 
-            await Task.WhenAll(clientSigTask, img1Task, img2Task, img3Task, houseTask);
+            await Task.WhenAll(clientSigTask, img1Task, img2Task, img3Task, img4Task, houseTask);
 
             return Results.Ok(new ServiceOrderImagesResponse(
                 Id: id,
@@ -226,6 +228,7 @@ public static partial class ServiceOrdersEndpoints
                 Image1: img1Task.Result,
                 Image2: img2Task.Result,
                 Image3: img3Task.Result,
+                Image4: img4Task.Result,
                 HouseFrontPicture: houseTask.Result));
         })
         .CacheOutput(itemPolicy)
@@ -1234,6 +1237,7 @@ public static partial class ServiceOrdersEndpoints
         dict["Image1"] = dto.Image1;
         dict["Image2"] = dto.Image2;
         dict["Image3"] = dto.Image3;
+        dict["Image4"] = dto.Image4;
         dict["housefrontpicture"] = dto.HouseFrontPicture;
         return dict;
     }
@@ -1267,6 +1271,7 @@ public static partial class ServiceOrdersEndpoints
             "Image1" => dto.Image1,
             "Image2" => dto.Image2,
             "Image3" => dto.Image3,
+            "Image4" => dto.Image4,
             "HouseFrontPicture" => dto.HouseFrontPicture,
             _ => null
         };
@@ -1382,6 +1387,7 @@ public static partial class ServiceOrdersEndpoints
         public string? Image1 { get; set; }
         public string? Image2 { get; set; }
         public string? Image3 { get; set; }
+        public string? Image4 { get; set; }
         public string? HouseFrontPicture { get; set; }
     }
 }
