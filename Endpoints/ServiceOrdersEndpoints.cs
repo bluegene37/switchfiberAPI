@@ -1,13 +1,16 @@
 using Dapper;
 using Microsoft.AspNetCore.Mvc;
+using SwitchReadApi.Audit;
 using SwitchReadApi.Common;
 using SwitchReadApi.Data;
 using SwitchReadApi.Models;
+using SwitchReadApi.Services;
 
 namespace SwitchReadApi.Endpoints;
 
-public static class ServiceOrdersEndpoints
+public static partial class ServiceOrdersEndpoints
 {
+    public const string ServiceOrdersCacheTag = "serviceorders";
     private const string TableName = "dbo.ServiceOrders";
 
     private const string SelectColumns = """
@@ -91,7 +94,8 @@ public static class ServiceOrdersEndpoints
         housefrontpicture AS HouseFrontPicture,
         techModifiedDate AS TechModifiedDate,
         assignedBy AS AssignedBy,
-        assignedDate AS AssignedDate
+        assignedDate AS AssignedDate,
+        AssignedTeamId AS AssignedTeamId
         """;
 
     private static readonly IReadOnlyDictionary<string, string> SortAllowlist =
@@ -103,6 +107,7 @@ public static class ServiceOrdersEndpoints
             ["fullName"] = "FullName",
             ["supportStatus"] = "SupportStatus",
             ["visitStatus"] = "VisitStatus",
+            ["assignedTeamId"] = "AssignedTeamId",
             ["modifiedDate"] = "ModifiedDate"
         };
 
@@ -117,6 +122,9 @@ public static class ServiceOrdersEndpoints
 
     private static void MapGroup(RouteGroupBuilder group, bool defaultPaged)
     {
+        var pagedPolicy = defaultPaged ? "ServiceOrdersList" : "PagedList";
+        var itemPolicy = defaultPaged ? "ServiceOrdersItem" : "SingleItem";
+
         var baseGet = group.MapGet("/", (
             HttpContext ctx,
             SqlConnectionFactory db,
@@ -125,14 +133,22 @@ public static class ServiceOrdersEndpoints
             [FromQuery] string? supportStatus,
             [FromQuery] string? visitStatus,
             [FromQuery] string? assignedEmail,
+            [FromQuery] int? assignedTeamId,
+            [FromQuery] int? assignedUserId,
+            [FromQuery] string? barangay,
+            [FromQuery] string? city,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryServiceOrdersAsync(ctx, db, snapshotCache, accountNumber, supportStatus, visitStatus, assignedEmail, fromDate, toDate, forcePaged: defaultPaged, ct));
+            QueryServiceOrdersAsync(ctx, db, snapshotCache, accountNumber, supportStatus, visitStatus, assignedEmail, assignedTeamId, assignedUserId, barangay, city, fromDate, toDate, forcePaged: defaultPaged, ct));
 
         if (defaultPaged)
         {
-            baseGet.CacheOutput("PagedList");
+            baseGet.CacheOutput(pagedPolicy);
+        }
+        else
+        {
+            baseGet.CacheOutput("V1QueryOnly");
         }
 
         group.MapGet("/paged", (
@@ -143,11 +159,15 @@ public static class ServiceOrdersEndpoints
             [FromQuery] string? supportStatus,
             [FromQuery] string? visitStatus,
             [FromQuery] string? assignedEmail,
+            [FromQuery] int? assignedTeamId,
+            [FromQuery] int? assignedUserId,
+            [FromQuery] string? barangay,
+            [FromQuery] string? city,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryServiceOrdersAsync(ctx, db, snapshotCache, accountNumber, supportStatus, visitStatus, assignedEmail, fromDate, toDate, forcePaged: true, ct))
-            .CacheOutput("PagedList");
+            QueryServiceOrdersAsync(ctx, db, snapshotCache, accountNumber, supportStatus, visitStatus, assignedEmail, assignedTeamId, assignedUserId, barangay, city, fromDate, toDate, forcePaged: true, ct))
+            .CacheOutput(pagedPolicy);
 
         group.MapGet("/{id:int}", async (int id, SqlConnectionFactory db, CancellationToken ct) =>
         {
@@ -159,7 +179,12 @@ public static class ServiceOrdersEndpoints
                 new CommandDefinition(sql, new { Id = id }, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));
 
             return item is null ? Results.NotFound() : Results.Ok(item);
-        }).CacheOutput("SingleItem");
+        }).CacheOutput(itemPolicy);
+
+        if (defaultPaged)
+        {
+            MapV2WriteAndUtilityEndpoints(group, itemPolicy);
+        }
     }
 
     private static Task<IResult> QueryServiceOrdersAsync(
@@ -170,6 +195,10 @@ public static class ServiceOrdersEndpoints
         string? supportStatus,
         string? visitStatus,
         string? assignedEmail,
+        int? assignedTeamId,
+        int? assignedUserId,
+        string? barangay,
+        string? city,
         DateTime? fromDate,
         DateTime? toDate,
         bool forcePaged,
@@ -181,12 +210,15 @@ public static class ServiceOrdersEndpoints
         filter.AddEquals("SupportStatus", "SupportStatus", supportStatus);
         filter.AddEquals("VisitStatus", "VisitStatus", visitStatus);
         filter.AddEquals("AssignedEmail", "AssignedEmail", assignedEmail);
+        filter.AddEquals("Barangay", "Barangay", barangay);
+        filter.AddEquals("City", "City", city);
         filter.AddDateRange("createdDate", fromDate, toDate);
+        AssignmentsEndpoints.AddWorkAssignmentFilter(filter, "SERVICE_ORDER", TableName, "id", assignedTeamId, assignedUserId);
         filter.AddSearch(paging.Search, "accountNumber", "FullName", "Username", "Concern", "ContactNumber");
 
-        var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY id DESC");
+        var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY id DESC", tieBreakerColumnSql: "id");
         return ReadQueryExecutor.ExecuteListAsync<ServiceOrderDto>(
             ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged,
-            snapshotCache: snapshotCache, cacheKey: "ServiceOrders", watermarkSql: WatermarkSql, ct: ct);
+            snapshotCache: snapshotCache, cacheKey: "ServiceOrders", watermarkSql: WatermarkSql, keyColumnSql: "id", ct: ct);
     }
 }

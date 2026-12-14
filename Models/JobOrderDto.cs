@@ -131,4 +131,13 @@ public sealed class JobOrderDto
     public string? Vlan { get; set; }
     public int? CreatedBy { get; set; }
     public DateTime? CreatedDate { get; set; }
+    public int? AssignedTeamId { get; set; }
 }
+
+public sealed record JobOrdersSummaryDto(
+    int TotalJobOrders,
+    IReadOnlyList<CountBucketDto> ByStatus,
+    IReadOnlyList<CountBucketDto> ByOnsiteStatus,
+    IReadOnlyList<CountBucketDto> ByPlan,
+    IReadOnlyList<CountBucketDto> ByCity,
+    IReadOnlyList<CountBucketDto> ByBarangay);

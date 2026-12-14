@@ -3,21 +3,39 @@ using System.IO.Compression;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Dapper;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.ResponseCompression;
+using Microsoft.OpenApi;
 using Scalar.AspNetCore;
+using SwitchReadApi.Audit;
 using SwitchReadApi.Common;
 using SwitchReadApi.Configuration;
 using SwitchReadApi.Data;
 using SwitchReadApi.Endpoints;
+using SwitchReadApi.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.Configure<DatabaseOptions>(builder.Configuration.GetSection(DatabaseOptions.SectionName));
 builder.Services.Configure<CachingOptions>(builder.Configuration.GetSection(CachingOptions.SectionName));
 builder.Services.Configure<CorsOptions>(builder.Configuration.GetSection(CorsOptions.SectionName));
+builder.Services.Configure<AuditOptions>(builder.Configuration.GetSection(AuditOptions.SectionName));
+builder.Services.Configure<ImagesOptions>(builder.Configuration.GetSection(ImagesOptions.SectionName));
+builder.Services.Configure<ResendOptions>(builder.Configuration.GetSection(ResendOptions.SectionName));
+builder.Services.Configure<FormOptions>(options =>
+{
+    options.MultipartBodyLengthLimit = 30L * 1024L * 1024L;
+});
 
 builder.Services.AddSingleton<SqlConnectionFactory>();
 builder.Services.AddSingleton<WatermarkSnapshotCache>();
+builder.Services.AddSingleton<AuditUserCache>();
+builder.Services.AddSingleton<AuditWriter>();
+builder.Services.AddSingleton<ServiceOrderImageStorage>();
+builder.Services.AddHttpClient<ResendEmailService>();
+builder.Services.AddSingleton<CdcAuditCollectorService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<CdcAuditCollectorService>());
+builder.Services.AddProblemDetails();
 
 builder.Services.ConfigureHttpJsonOptions(options =>
 {
@@ -36,6 +54,7 @@ builder.Services.Configure<BrotliCompressionProviderOptions>(o => o.Level = Comp
 builder.Services.Configure<GzipCompressionProviderOptions>(o => o.Level = CompressionLevel.Fastest);
 
 var cachingOptions = builder.Configuration.GetSection(CachingOptions.SectionName).Get<CachingOptions>() ?? new CachingOptions();
+var auditOptions = builder.Configuration.GetSection(AuditOptions.SectionName).Get<AuditOptions>() ?? new AuditOptions();
 builder.Services.AddOutputCache(options =>
 {
     options.SizeLimit = cachingOptions.SizeLimitMb * 1024L * 1024L;
@@ -44,7 +63,40 @@ builder.Services.AddOutputCache(options =>
         TimeSpan.FromSeconds(cachingOptions.UnpagedTtlSeconds),
         TimeSpan.FromSeconds(cachingOptions.PagedTtlSeconds)));
     options.AddPolicy("PagedList", new ReadOutputCachePolicy(TimeSpan.FromSeconds(cachingOptions.PagedTtlSeconds)));
+    options.AddPolicy("V1QueryOnly", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(cachingOptions.PagedTtlSeconds),
+        skipWhenNoQueryParams: true));
     options.AddPolicy("SingleItem", new ReadOutputCachePolicy(TimeSpan.FromSeconds(cachingOptions.SingleItemTtlSeconds)));
+    options.AddPolicy("StatusList", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(cachingOptions.PagedTtlSeconds),
+        tag: StatusEndpoints.StatusCacheTag));
+    options.AddPolicy("StatusItem", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(cachingOptions.SingleItemTtlSeconds),
+        tag: StatusEndpoints.StatusCacheTag));
+    options.AddPolicy("AuditList", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(auditOptions.CacheTtlSeconds),
+        tag: AuditWriter.AuditCacheTag));
+    options.AddPolicy("TeamsList", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(cachingOptions.PagedTtlSeconds),
+        tag: TeamsEndpoints.TeamsCacheTag));
+    options.AddPolicy("AssignmentsList", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(cachingOptions.SingleItemTtlSeconds),
+        tag: AssignmentsEndpoints.AssignmentsCacheTag));
+    options.AddPolicy("JobOrdersList", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(cachingOptions.PagedTtlSeconds),
+        tag: JobOrdersEndpoints.JobOrdersCacheTag));
+    options.AddPolicy("JobOrdersItem", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(cachingOptions.SingleItemTtlSeconds),
+        tag: JobOrdersEndpoints.JobOrdersCacheTag));
+    options.AddPolicy("ServiceOrdersList", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(cachingOptions.PagedTtlSeconds),
+        tag: ServiceOrdersEndpoints.ServiceOrdersCacheTag));
+    options.AddPolicy("ServiceOrdersItem", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(cachingOptions.SingleItemTtlSeconds),
+        tag: ServiceOrdersEndpoints.ServiceOrdersCacheTag));
+    options.AddPolicy("WorkClocksList", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(10),
+        tag: WorkClocksEndpoints.WorkClocksCacheTag));
 });
 
 var corsOptions = builder.Configuration.GetSection(CorsOptions.SectionName).Get<CorsOptions>() ?? new CorsOptions();
@@ -57,14 +109,51 @@ builder.Services.AddCors(options =>
             policy.WithOrigins(corsOptions.AllowedOrigins)
                   .AllowCredentials()
                   .AllowAnyHeader()
-                  .WithMethods("GET", "HEAD", "OPTIONS")
-                  .WithExposedHeaders("Content-Disposition", "Content-Length", "Content-Type", "X-Total-Count", "X-ReadApi-Source", "X-Elapsed-Ms", "X-Api-Version", "X-Cache-Status")
+                  .WithMethods("GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE")
+                  .WithExposedHeaders("Content-Disposition", "Content-Length", "Content-Type", "ETag", "Location", "X-Total-Count", "X-ReadApi-Source", "X-Elapsed-Ms", "X-Api-Version", "X-Cache-Status", "X-Email-Notification")
                   .SetPreflightMaxAge(TimeSpan.FromMinutes(10));
         }
     });
 });
 
-builder.Services.AddOpenApi();
+builder.Services.AddOpenApi("v2", options =>
+{
+    options.ShouldInclude = description =>
+        (description.RelativePath ?? string.Empty)
+            .TrimStart('/')
+            .StartsWith("api/v2/", StringComparison.OrdinalIgnoreCase);
+
+    options.AddDocumentTransformer((document, _, _) =>
+    {
+        document.Info.Title = "SwitchFiber API v2";
+        document.Info.Version = "v2";
+        document.Servers = [];
+        return Task.CompletedTask;
+    });
+
+    options.AddOperationTransformer((operation, context, _) =>
+    {
+        OpenApiExtensions.AddCommonQueryParameters(operation, context);
+        return Task.CompletedTask;
+    });
+});
+
+builder.Services.AddOpenApi("v1", options =>
+{
+    options.AddDocumentTransformer((document, _, _) =>
+    {
+        document.Info.Title = "SwitchFiber Read/Write API (All Routes)";
+        document.Info.Version = "v1";
+        document.Servers = [];
+        return Task.CompletedTask;
+    });
+
+    options.AddOperationTransformer((operation, context, _) =>
+    {
+        OpenApiExtensions.AddCommonQueryParameters(operation, context);
+        return Task.CompletedTask;
+    });
+});
 
 var app = builder.Build();
 
@@ -89,7 +178,7 @@ app.Use(async (context, next) =>
     if (sw.ElapsedMilliseconds > 1000)
     {
         app.Logger.LogWarning(
-            "Slow read {Method} {Path}{Query} took {ElapsedMs} ms (Status {StatusCode})",
+            "Slow request {Method} {Path}{Query} took {ElapsedMs} ms (Status {StatusCode})",
             context.Request.Method,
             context.Request.Path,
             context.Request.QueryString,
@@ -104,9 +193,21 @@ app.UseOutputCache();
 
 app.MapOpenApi("/openapi/{documentName}.json");
 app.MapOpenApi("/api/v2/openapi/{documentName}.json");
-app.MapScalarApiReference("/scalar/v1", options => options.WithOpenApiRoutePattern("/openapi/{documentName}.json"));
-app.MapScalarApiReference("/scalar/v2", options => options.WithOpenApiRoutePattern("/api/v2/openapi/{documentName}.json"));
-app.MapScalarApiReference("/api/v2/docs", options => options.WithOpenApiRoutePattern("/api/v2/openapi/{documentName}.json"));
+
+app.MapScalarApiReference("/scalar/v1", options => options
+    .WithTitle("SwitchFiber API v1")
+    .WithOpenApiRoutePattern("/openapi/{documentName}.json")
+    .AddDocument("v1", "SwitchFiber API v1", isDefault: true)
+    .WithDynamicBaseServerUrl(true));
+
+Action<ScalarOptions> configureScalarV2 = options => options
+    .WithTitle("SwitchFiber API v2")
+    .WithOpenApiRoutePattern("/api/v2/openapi/{documentName}.json")
+    .AddDocument("v2", "SwitchFiber API v2", isDefault: true)
+    .WithDynamicBaseServerUrl(true);
+
+app.MapScalarApiReference("/scalar/v2", configureScalarV2);
+app.MapScalarApiReference("/api/v2/docs", configureScalarV2);
 
 IResult BuildHealthResult(string version) => Results.Ok(new
 {
@@ -163,7 +264,13 @@ app.MapInvoicesEndpoints();
 app.MapServiceOrdersEndpoints();
 app.MapDiscountsEndpoints();
 app.MapBillingDetailsEndpoints();
+app.MapRadiusUserEndpoints();
 app.MapJobOrdersEndpoints();
 app.MapApplicationsEndpoints();
+app.MapStatusEndpoints();
+app.MapAuditLogsEndpoints();
+app.MapTeamsEndpoints();
+app.MapAssignmentsEndpoints();
+app.MapWorkClocksEndpoints();
 
 app.Run();

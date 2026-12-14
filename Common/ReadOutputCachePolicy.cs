@@ -6,11 +6,19 @@ public sealed class ReadOutputCachePolicy : IOutputCachePolicy
 {
     private readonly TimeSpan _defaultTtl;
     private readonly TimeSpan? _pagedOverrideTtl;
+    private readonly bool _skipWhenNoQueryParams;
+    private readonly string? _tag;
 
-    public ReadOutputCachePolicy(TimeSpan defaultTtl, TimeSpan? pagedOverrideTtl = null)
+    public ReadOutputCachePolicy(
+        TimeSpan defaultTtl,
+        TimeSpan? pagedOverrideTtl = null,
+        bool skipWhenNoQueryParams = false,
+        string? tag = null)
     {
         _defaultTtl = defaultTtl;
         _pagedOverrideTtl = pagedOverrideTtl;
+        _skipWhenNoQueryParams = skipWhenNoQueryParams;
+        _tag = tag;
     }
 
     public ValueTask CacheRequestAsync(OutputCacheContext context, CancellationToken cancellation)
@@ -18,7 +26,7 @@ public sealed class ReadOutputCachePolicy : IOutputCachePolicy
         var request = context.HttpContext.Request;
         var isCacheableMethod = HttpMethods.IsGet(request.Method) || HttpMethods.IsHead(request.Method);
 
-        if (!isCacheableMethod || ShouldBypassCache(request))
+        if (!isCacheableMethod || ShouldBypassCache(request) || (_skipWhenNoQueryParams && request.Query.Count == 0))
         {
             context.EnableOutputCaching = false;
             context.AllowCacheLookup = false;
@@ -38,6 +46,11 @@ public sealed class ReadOutputCachePolicy : IOutputCachePolicy
             ? _pagedOverrideTtl.Value
             : _defaultTtl;
         context.CacheVaryByRules.QueryKeys = "*";
+
+        if (!string.IsNullOrEmpty(_tag))
+        {
+            context.Tags.Add(_tag);
+        }
 
         return ValueTask.CompletedTask;
     }

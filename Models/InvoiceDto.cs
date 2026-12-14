@@ -46,3 +46,18 @@ public sealed class InvoiceDto
     public int? Barangay { get; set; }
     public string? City { get; set; }
 }
+
+public sealed record MonthlyAmountBucketDto(
+    string Month,
+    int Count,
+    decimal TotalAmount,
+    decimal ReceivedPayment);
+
+public sealed record InvoicesSummaryDto(
+    int TotalInvoices,
+    decimal TotalAmount,
+    decimal TotalReceivedPayment,
+    decimal TotalInvoiceBalance,
+    IReadOnlyList<CountBucketDto> ByStatus,
+    IReadOnlyList<CountBucketDto> ByPaymentMethod,
+    IReadOnlyList<MonthlyAmountBucketDto> ByMonth);

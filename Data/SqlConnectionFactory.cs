@@ -5,11 +5,12 @@ using SwitchReadApi.Configuration;
 namespace SwitchReadApi.Data;
 
 /// <summary>
-/// Creates pooled, read-intent SQL Server connections for Azure SQL / SQL Server.
+/// Creates pooled SQL Server connections for Azure SQL / SQL Server.
 /// </summary>
 public sealed class SqlConnectionFactory
 {
     private readonly string _connectionString;
+    private readonly string _writeConnectionString;
     private readonly string _databaseName;
 
     public int CommandTimeoutSeconds { get; }
@@ -43,11 +44,15 @@ public sealed class SqlConnectionFactory
         }
 
         _connectionString = builder.ConnectionString;
+        builder.ApplicationIntent = ApplicationIntent.ReadWrite;
+        _writeConnectionString = builder.ConnectionString;
         _databaseName = string.IsNullOrWhiteSpace(builder.InitialCatalog) ? "unknown" : builder.InitialCatalog;
         CommandTimeoutSeconds = Math.Clamp(opts.CommandTimeoutSeconds, 5, 300);
     }
 
     public SqlConnection CreateConnection() => new(_connectionString);
+
+    public SqlConnection CreateWriteConnection() => new(_writeConnectionString);
 
     public string GetSafeDatabaseName() => _databaseName;
 }

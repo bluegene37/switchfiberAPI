@@ -36,3 +36,10 @@ public sealed class PaymentDto
     public string? Plan { get; set; }
     public decimal? AccountBalance { get; set; }
 }
+
+public sealed record PaymentsSummaryDto(
+    int TotalPayments,
+    decimal TotalReceivedPayment,
+    IReadOnlyList<CountBucketDto> ByStatus,
+    IReadOnlyList<CountBucketDto> ByPaymentMethod,
+    IReadOnlyList<MonthlyAmountBucketDto> ByMonth);

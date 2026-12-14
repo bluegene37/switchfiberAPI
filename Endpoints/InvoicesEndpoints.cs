@@ -76,10 +76,12 @@ public static class InvoicesEndpoints
             [FromQuery] string? accountNo,
             [FromQuery] string? invoiceNo,
             [FromQuery] string? invoiceStatus,
+            [FromQuery] string? barangay,
+            [FromQuery] string? city,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryInvoicesAsync(ctx, db, snapshotCache, accountNo, invoiceNo, invoiceStatus, fromDate, toDate, forcePaged: defaultPaged, ct));
+            QueryInvoicesAsync(ctx, db, snapshotCache, accountNo, invoiceNo, invoiceStatus, barangay, city, fromDate, toDate, forcePaged: defaultPaged, ct));
 
         if (defaultPaged)
         {
@@ -93,11 +95,81 @@ public static class InvoicesEndpoints
             [FromQuery] string? accountNo,
             [FromQuery] string? invoiceNo,
             [FromQuery] string? invoiceStatus,
+            [FromQuery] string? barangay,
+            [FromQuery] string? city,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryInvoicesAsync(ctx, db, snapshotCache, accountNo, invoiceNo, invoiceStatus, fromDate, toDate, forcePaged: true, ct))
+            QueryInvoicesAsync(ctx, db, snapshotCache, accountNo, invoiceNo, invoiceStatus, barangay, city, fromDate, toDate, forcePaged: true, ct))
             .CacheOutput("PagedList");
+
+        if (defaultPaged)
+        {
+            group.MapGet("/summary", async (
+                SqlConnectionFactory db,
+                [FromQuery] DateTime? fromDate,
+                [FromQuery] DateTime? toDate,
+                [FromQuery] string? city,
+                [FromQuery] string? barangay,
+                CancellationToken ct) =>
+            {
+                var filter = new SqlFilterBuilder();
+                AddLocationFilters(filter, city, barangay);
+                filter.AddDateRange("InvoiceDate", fromDate, toDate);
+                var whereSql = filter.BuildWhere();
+                var monthWhere = string.IsNullOrEmpty(whereSql)
+                    ? "WHERE InvoiceDate IS NOT NULL"
+                    : $"{whereSql} AND InvoiceDate IS NOT NULL";
+
+                await using var conn = db.CreateConnection();
+                await conn.OpenAsync(ct);
+
+                var sql = $"""
+                    SELECT
+                        COUNT(*) AS TotalInvoices,
+                        CAST(ISNULL(SUM(ISNULL(TotalAmount, 0)), 0) AS decimal(18,2)) AS TotalAmount,
+                        CAST(ISNULL(SUM(ISNULL(ReceivedPayment, 0)), 0) AS decimal(18,2)) AS TotalReceivedPayment,
+                        CAST(ISNULL(SUM(CAST(ISNULL(InvoiceBalance, 0) AS decimal(18,2))), 0) AS decimal(18,2)) AS TotalInvoiceBalance
+                    FROM {TableName} {whereSql};
+
+                    SELECT ISNULL(NULLIF(LTRIM(RTRIM(InvoiceStatus)), N''), N'Unassigned') AS [Key], COUNT(*) AS [Count]
+                    FROM {TableName} {whereSql}
+                    GROUP BY ISNULL(NULLIF(LTRIM(RTRIM(InvoiceStatus)), N''), N'Unassigned')
+                    ORDER BY [Count] DESC;
+
+                    SELECT ISNULL(NULLIF(LTRIM(RTRIM(PaymentMethod)), N''), N'Unassigned') AS [Key], COUNT(*) AS [Count]
+                    FROM {TableName} {whereSql}
+                    GROUP BY ISNULL(NULLIF(LTRIM(RTRIM(PaymentMethod)), N''), N'Unassigned')
+                    ORDER BY [Count] DESC;
+
+                    SELECT
+                        CONVERT(char(7), InvoiceDate, 120) AS [Month],
+                        COUNT(*) AS [Count],
+                        CAST(ISNULL(SUM(ISNULL(TotalAmount, 0)), 0) AS decimal(18,2)) AS TotalAmount,
+                        CAST(ISNULL(SUM(ISNULL(ReceivedPayment, 0)), 0) AS decimal(18,2)) AS ReceivedPayment
+                    FROM {TableName} {monthWhere}
+                    GROUP BY CONVERT(char(7), InvoiceDate, 120)
+                    ORDER BY [Month] ASC;
+                    """;
+
+                using var multi = await conn.QueryMultipleAsync(
+                    new CommandDefinition(sql, filter.Parameters, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));
+
+                var totals = await multi.ReadSingleAsync<InvoicesTotalsRow>();
+                var byStatus = (await multi.ReadAsync<CountBucketDto>()).AsList();
+                var byPaymentMethod = (await multi.ReadAsync<CountBucketDto>()).AsList();
+                var byMonth = (await multi.ReadAsync<MonthlyAmountBucketDto>()).AsList();
+
+                return Results.Ok(new InvoicesSummaryDto(
+                    totals.TotalInvoices,
+                    totals.TotalAmount,
+                    totals.TotalReceivedPayment,
+                    totals.TotalInvoiceBalance,
+                    byStatus,
+                    byPaymentMethod,
+                    byMonth));
+            }).CacheOutput("PagedList");
+        }
 
         group.MapGet("/{id:int}", async (int id, SqlConnectionFactory db, CancellationToken ct) =>
         {
@@ -119,6 +191,8 @@ public static class InvoicesEndpoints
         string? accountNo,
         string? invoiceNo,
         string? invoiceStatus,
+        string? barangay,
+        string? city,
         DateTime? fromDate,
         DateTime? toDate,
         bool forcePaged,
@@ -129,6 +203,7 @@ public static class InvoicesEndpoints
         filter.AddEquals("AccountNo", "AccountNo", accountNo);
         filter.AddEquals("InvoiceNo", "InvoiceNo", invoiceNo);
         filter.AddEquals("InvoiceStatus", "InvoiceStatus", invoiceStatus);
+        AddLocationFilters(filter, city, barangay);
         filter.AddDateRange("InvoiceDate", fromDate, toDate);
         filter.AddSearch(paging.Search, "AccountNo", "InvoiceNo", "FullName", "TransactionID", "ORNo");
 
@@ -136,5 +211,34 @@ public static class InvoicesEndpoints
         return ReadQueryExecutor.ExecuteListAsync<InvoiceDto>(
             ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged,
             snapshotCache: snapshotCache, cacheKey: "Invoices", watermarkSql: WatermarkSql, ct: ct);
+    }
+
+    private static void AddLocationFilters(SqlFilterBuilder filter, string? city, string? barangay)
+    {
+        filter.AddEquals("City", "City", city);
+        if (string.IsNullOrWhiteSpace(barangay))
+        {
+            return;
+        }
+
+        var trimmed = barangay.Trim();
+        if (int.TryParse(trimmed, out var barangayId))
+        {
+            filter.AddEqualsInt("Barangay", "BarangayId", barangayId);
+        }
+        else
+        {
+            filter.AddRawCondition(
+                "EXISTS (SELECT 1 FROM dbo.Barangay b WHERE b.id = dbo.Invoices.Barangay AND b.name = @BarangayName)");
+            filter.Parameters.Add("BarangayName", trimmed);
+        }
+    }
+
+    private sealed class InvoicesTotalsRow
+    {
+        public int TotalInvoices { get; set; }
+        public decimal TotalAmount { get; set; }
+        public decimal TotalReceivedPayment { get; set; }
+        public decimal TotalInvoiceBalance { get; set; }
     }
 }

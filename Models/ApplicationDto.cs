@@ -45,3 +45,10 @@ public sealed class ApplicationDto
     [JsonPropertyName("applicationid")]
     public string? Applicationid { get; set; }
 }
+
+public sealed record ApplicationsSummaryDto(
+    int TotalApplications,
+    IReadOnlyList<CountBucketDto> ByStatus,
+    IReadOnlyList<CountBucketDto> ByPlan,
+    IReadOnlyList<CountBucketDto> ByCity,
+    IReadOnlyList<CountBucketDto> ByBarangay);

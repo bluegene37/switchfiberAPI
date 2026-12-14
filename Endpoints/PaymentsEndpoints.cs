@@ -72,10 +72,12 @@ public static class PaymentsEndpoints
             [FromQuery] string? accountNo,
             [FromQuery] string? status,
             [FromQuery] string? paymentMethod,
+            [FromQuery] string? barangay,
+            [FromQuery] string? city,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryPaymentsAsync(ctx, db, snapshotCache, accountNo, status, paymentMethod, fromDate, toDate, forcePaged: defaultPaged, ct));
+            QueryPaymentsAsync(ctx, db, snapshotCache, accountNo, status, paymentMethod, barangay, city, fromDate, toDate, forcePaged: defaultPaged, ct));
 
         if (defaultPaged)
         {
@@ -89,11 +91,80 @@ public static class PaymentsEndpoints
             [FromQuery] string? accountNo,
             [FromQuery] string? status,
             [FromQuery] string? paymentMethod,
+            [FromQuery] string? barangay,
+            [FromQuery] string? city,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryPaymentsAsync(ctx, db, snapshotCache, accountNo, status, paymentMethod, fromDate, toDate, forcePaged: true, ct))
+            QueryPaymentsAsync(ctx, db, snapshotCache, accountNo, status, paymentMethod, barangay, city, fromDate, toDate, forcePaged: true, ct))
             .CacheOutput("PagedList");
+
+        if (defaultPaged)
+        {
+            group.MapGet("/summary", async (
+                SqlConnectionFactory db,
+                [FromQuery] DateTime? fromDate,
+                [FromQuery] DateTime? toDate,
+                [FromQuery] string? city,
+                [FromQuery] string? barangay,
+                CancellationToken ct) =>
+            {
+                var filter = new SqlFilterBuilder();
+                filter.AddEquals("City", "City", city);
+                filter.AddEquals("Barangay", "Barangay", barangay);
+                filter.AddDateRange("PaymentDate", fromDate, toDate, dateOnlyColumn: true);
+                var whereSql = filter.BuildWhere();
+
+                const string dateExpr = "COALESCE(CAST(PaymentDate AS datetime2), CAST(DateProcessed AS datetime2))";
+                var monthWhere = string.IsNullOrEmpty(whereSql)
+                    ? $"WHERE {dateExpr} IS NOT NULL"
+                    : $"{whereSql} AND {dateExpr} IS NOT NULL";
+
+                await using var conn = db.CreateConnection();
+                await conn.OpenAsync(ct);
+
+                var sql = $"""
+                    SELECT
+                        COUNT(*) AS TotalPayments,
+                        CAST(ISNULL(SUM(ISNULL(ReceivedPayment, 0)), 0) AS decimal(18,2)) AS TotalReceivedPayment
+                    FROM {TableName} {whereSql};
+
+                    SELECT ISNULL(NULLIF(LTRIM(RTRIM(Status)), N''), N'Unassigned') AS [Key], COUNT(*) AS [Count]
+                    FROM {TableName} {whereSql}
+                    GROUP BY ISNULL(NULLIF(LTRIM(RTRIM(Status)), N''), N'Unassigned')
+                    ORDER BY [Count] DESC;
+
+                    SELECT ISNULL(NULLIF(LTRIM(RTRIM(PaymentMethod)), N''), N'Unassigned') AS [Key], COUNT(*) AS [Count]
+                    FROM {TableName} {whereSql}
+                    GROUP BY ISNULL(NULLIF(LTRIM(RTRIM(PaymentMethod)), N''), N'Unassigned')
+                    ORDER BY [Count] DESC;
+
+                    SELECT
+                        CONVERT(char(7), {dateExpr}, 120) AS [Month],
+                        COUNT(*) AS [Count],
+                        CAST(ISNULL(SUM(ISNULL(ReceivedPayment, 0)), 0) AS decimal(18,2)) AS TotalAmount,
+                        CAST(ISNULL(SUM(ISNULL(ReceivedPayment, 0)), 0) AS decimal(18,2)) AS ReceivedPayment
+                    FROM {TableName} {monthWhere}
+                    GROUP BY CONVERT(char(7), {dateExpr}, 120)
+                    ORDER BY [Month] ASC;
+                    """;
+
+                using var multi = await conn.QueryMultipleAsync(
+                    new CommandDefinition(sql, filter.Parameters, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));
+
+                var totals = await multi.ReadSingleAsync<PaymentsTotalsRow>();
+                var byStatus = (await multi.ReadAsync<CountBucketDto>()).AsList();
+                var byPaymentMethod = (await multi.ReadAsync<CountBucketDto>()).AsList();
+                var byMonth = (await multi.ReadAsync<MonthlyAmountBucketDto>()).AsList();
+
+                return Results.Ok(new PaymentsSummaryDto(
+                    totals.TotalPayments,
+                    totals.TotalReceivedPayment,
+                    byStatus,
+                    byPaymentMethod,
+                    byMonth));
+            }).CacheOutput("PagedList");
+        }
 
         group.MapGet("/search", async (
             HttpContext ctx,
@@ -162,6 +233,8 @@ public static class PaymentsEndpoints
         string? accountNo,
         string? status,
         string? paymentMethod,
+        string? barangay,
+        string? city,
         DateTime? fromDate,
         DateTime? toDate,
         bool forcePaged,
@@ -172,6 +245,8 @@ public static class PaymentsEndpoints
         filter.AddEquals("AccountNo", "AccountNo", accountNo);
         filter.AddEquals("Status", "Status", status);
         filter.AddEquals("PaymentMethod", "PaymentMethod", paymentMethod);
+        filter.AddEquals("Barangay", "Barangay", barangay);
+        filter.AddEquals("City", "City", city);
         filter.AddDateRange("PaymentDate", fromDate, toDate, dateOnlyColumn: true);
         filter.AddSearch(paging.Search, "TransactionID", "AccountNo", "FullName", "ReferenceNo", "ORNo");
 
@@ -179,5 +254,11 @@ public static class PaymentsEndpoints
         return ReadQueryExecutor.ExecuteListAsync<PaymentDto>(
             ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged,
             snapshotCache: snapshotCache, cacheKey: "Payments", watermarkSql: WatermarkSql, ct: ct);
+    }
+
+    private sealed class PaymentsTotalsRow
+    {
+        public int TotalPayments { get; set; }
+        public decimal TotalReceivedPayment { get; set; }
     }
 }

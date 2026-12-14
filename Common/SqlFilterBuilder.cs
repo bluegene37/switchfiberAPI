@@ -29,6 +29,56 @@ public sealed class SqlFilterBuilder
         Parameters.Add(paramName, value.Value);
     }
 
+    public void AddEqualsBool(string columnSql, string paramName, bool? value)
+    {
+        if (!value.HasValue)
+        {
+            return;
+        }
+
+        _conditions.Add($"{columnSql} = @{paramName}");
+        Parameters.Add(paramName, value.Value);
+    }
+
+    public void AddIn(string columnSql, string paramPrefix, IReadOnlyList<string> values)
+    {
+        if (values.Count == 0)
+        {
+            return;
+        }
+
+        var deduped = new List<string>(values.Count);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in values)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            var trimmed = raw.Trim();
+            if (seen.Add(trimmed))
+            {
+                deduped.Add(trimmed);
+            }
+        }
+
+        if (deduped.Count == 0)
+        {
+            return;
+        }
+
+        var paramNames = new string[deduped.Count];
+        for (var i = 0; i < deduped.Count; i++)
+        {
+            var paramName = $"{paramPrefix}{i}";
+            paramNames[i] = $"@{paramName}";
+            Parameters.Add(paramName, deduped[i]);
+        }
+
+        _conditions.Add($"{columnSql} IN ({string.Join(", ", paramNames)})");
+    }
+
     public void AddDateRange(string columnSql, DateTime? fromDate, DateTime? toDate, bool dateOnlyColumn = false)
     {
         if (fromDate.HasValue)
@@ -79,6 +129,14 @@ public sealed class SqlFilterBuilder
         var clauses = string.Join(" OR ", columnsSql.Select(c => $"{c} LIKE @Search ESCAPE '\\'"));
         _conditions.Add($"({clauses})");
         Parameters.Add("Search", $"%{escaped}%");
+    }
+
+    public void AddRawCondition(string sqlCondition)
+    {
+        if (!string.IsNullOrWhiteSpace(sqlCondition))
+        {
+            _conditions.Add(sqlCondition);
+        }
     }
 
     public string BuildWhere() =>

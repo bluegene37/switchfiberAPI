@@ -121,4 +121,12 @@ public sealed class ServiceOrderDto
     public DateTime? TechModifiedDate { get; set; }
     public string? AssignedBy { get; set; }
     public DateTime? AssignedDate { get; set; }
+    public int? AssignedTeamId { get; set; }
 }
+
+public sealed record ServiceOrdersSummaryDto(
+    int TotalServiceOrders,
+    IReadOnlyList<CountBucketDto> BySupportStatus,
+    IReadOnlyList<CountBucketDto> ByVisitStatus,
+    IReadOnlyList<CountBucketDto> ByConcern,
+    IReadOnlyList<CountBucketDto> ByPriorityLevel);

@@ -27,3 +27,36 @@ public sealed class DatabaseOptions
     public int MinPoolSize { get; set; } = 10;
     public int MaxPoolSize { get; set; } = 200;
 }
+
+public sealed class AuditOptions
+{
+    public const string SectionName = "Audit";
+
+    public bool Enabled { get; set; } = true;
+    public int PollIntervalSeconds { get; set; } = 15;
+    public int BatchSize { get; set; } = 200;
+    public int MaxBatchesPerTablePerTick { get; set; } = 5;
+    public int BatchYieldMs { get; set; } = 200;
+    public int UserCacheMinutes { get; set; } = 5;
+    public int CacheTtlSeconds { get; set; } = 10;
+}
+
+public sealed class ImagesOptions
+{
+    public const string SectionName = "Images";
+
+    public string ServiceOrderRootFolder { get; set; } = string.Empty;
+    public long MaxFileSizeBytes { get; set; } = 15L * 1024L * 1024L;
+}
+
+public sealed class ResendOptions
+{
+    public const string SectionName = "Resend";
+
+    public bool Enabled { get; set; }
+    public string ApiKey { get; set; } = string.Empty;
+    public string BaseUrl { get; set; } = "https://api.resend.com";
+    public string FromEmail { get; set; } = "noreply@switchfiber.ph";
+    public string FromName { get; set; } = "SwitchFiber Support";
+    public int TimeoutSeconds { get; set; } = 10;
+}

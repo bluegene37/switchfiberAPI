@@ -107,6 +107,62 @@ public static class ApplicationsEndpoints
             QueryApplicationsAsync(ctx, db, snapshotCache, status, fromDate, toDate, barangay, city, forcePaged: true, ct))
             .CacheOutput("PagedList");
 
+        if (defaultPaged)
+        {
+            group.MapGet("/summary", async (
+                SqlConnectionFactory db,
+                [FromQuery] DateTime? fromDate,
+                [FromQuery] DateTime? toDate,
+                [FromQuery] string? city,
+                [FromQuery] string? barangay,
+                CancellationToken ct) =>
+            {
+                var filter = new SqlFilterBuilder();
+                filter.AddEquals("City", "City", city);
+                filter.AddEquals("Barangay", "Barangay", barangay);
+                filter.AddDateRange("TRY_CONVERT(datetime2, LEFT([Timestamp], 19))", fromDate, toDate);
+                var whereSql = filter.BuildWhere();
+
+                await using var conn = db.CreateConnection();
+                await conn.OpenAsync(ct);
+
+                var sql = $"""
+                    SELECT COUNT(*) FROM {TableName} {whereSql};
+
+                    SELECT ISNULL(NULLIF(LTRIM(RTRIM(Status)), N''), N'Unassigned') AS [Key], COUNT(*) AS [Count]
+                    FROM {TableName} {whereSql}
+                    GROUP BY ISNULL(NULLIF(LTRIM(RTRIM(Status)), N''), N'Unassigned')
+                    ORDER BY [Count] DESC;
+
+                    SELECT ISNULL(NULLIF(LTRIM(RTRIM(DesiredPlan)), N''), N'Unassigned') AS [Key], COUNT(*) AS [Count]
+                    FROM {TableName} {whereSql}
+                    GROUP BY ISNULL(NULLIF(LTRIM(RTRIM(DesiredPlan)), N''), N'Unassigned')
+                    ORDER BY [Count] DESC;
+
+                    SELECT ISNULL(NULLIF(LTRIM(RTRIM(City)), N''), N'Unassigned') AS [Key], COUNT(*) AS [Count]
+                    FROM {TableName} {whereSql}
+                    GROUP BY ISNULL(NULLIF(LTRIM(RTRIM(City)), N''), N'Unassigned')
+                    ORDER BY [Count] DESC;
+
+                    SELECT ISNULL(NULLIF(LTRIM(RTRIM(Barangay)), N''), N'Unassigned') AS [Key], COUNT(*) AS [Count]
+                    FROM {TableName} {whereSql}
+                    GROUP BY ISNULL(NULLIF(LTRIM(RTRIM(Barangay)), N''), N'Unassigned')
+                    ORDER BY [Count] DESC;
+                    """;
+
+                using var multi = await conn.QueryMultipleAsync(
+                    new CommandDefinition(sql, filter.Parameters, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));
+
+                var total = await multi.ReadSingleAsync<int>();
+                var byStatus = (await multi.ReadAsync<CountBucketDto>()).AsList();
+                var byPlan = (await multi.ReadAsync<CountBucketDto>()).AsList();
+                var byCity = (await multi.ReadAsync<CountBucketDto>()).AsList();
+                var byBarangay = (await multi.ReadAsync<CountBucketDto>()).AsList();
+
+                return Results.Ok(new ApplicationsSummaryDto(total, byStatus, byPlan, byCity, byBarangay));
+            }).CacheOutput("PagedList");
+        }
+
         group.MapGet("/filter", (
             HttpContext ctx,
             SqlConnectionFactory db,

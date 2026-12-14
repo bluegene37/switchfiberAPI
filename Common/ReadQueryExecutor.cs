@@ -22,6 +22,7 @@ public static class ReadQueryExecutor
         WatermarkSnapshotCache? snapshotCache = null,
         string? cacheKey = null,
         string? watermarkSql = null,
+        string? keyColumnSql = null,
         CancellationToken ct = default)
     {
         if (!forcePaged &&
@@ -45,11 +46,26 @@ public static class ReadQueryExecutor
             parameters.Add("Offset", paging.Offset);
             parameters.Add("PageSize", paging.PageSize);
 
-            var sql = $"""
-                SELECT COUNT(*) FROM {tableNameSql} {whereSql};
-                SELECT {selectColumnsSql} FROM {tableNameSql} {whereSql} {orderBySql}
-                OFFSET @Offset ROWS FETCH NEXT @PageSize ROWS ONLY;
-                """;
+            var sql = !string.IsNullOrWhiteSpace(keyColumnSql)
+                ? $"""
+                    SELECT COUNT(*) FROM {tableNameSql} {whereSql};
+                    WITH PageIds AS (
+                        SELECT {keyColumnSql}
+                        FROM {tableNameSql}
+                        {whereSql}
+                        {orderBySql}
+                        OFFSET @Offset ROWS FETCH NEXT @PageSize ROWS ONLY
+                    )
+                    SELECT {selectColumnsSql}
+                    FROM {tableNameSql}
+                    WHERE {keyColumnSql} IN (SELECT {keyColumnSql} FROM PageIds)
+                    {orderBySql};
+                    """
+                : $"""
+                    SELECT COUNT(*) FROM {tableNameSql} {whereSql};
+                    SELECT {selectColumnsSql} FROM {tableNameSql} {whereSql} {orderBySql}
+                    OFFSET @Offset ROWS FETCH NEXT @PageSize ROWS ONLY;
+                    """;
 
             using var multi = await conn.QueryMultipleAsync(
                 new CommandDefinition(sql, parameters, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));

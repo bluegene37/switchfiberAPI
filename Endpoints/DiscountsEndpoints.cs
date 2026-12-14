@@ -69,10 +69,12 @@ public static class DiscountsEndpoints
             WatermarkSnapshotCache snapshotCache,
             [FromQuery] string? accountNo,
             [FromQuery] string? discountStatus,
+            [FromQuery] string? barangay,
+            [FromQuery] string? city,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryDiscountsAsync(ctx, db, snapshotCache, accountNo, discountStatus, fromDate, toDate, forcePaged: defaultPaged, ct));
+            QueryDiscountsAsync(ctx, db, snapshotCache, accountNo, discountStatus, barangay, city, fromDate, toDate, forcePaged: defaultPaged, ct));
 
         if (defaultPaged)
         {
@@ -85,10 +87,12 @@ public static class DiscountsEndpoints
             WatermarkSnapshotCache snapshotCache,
             [FromQuery] string? accountNo,
             [FromQuery] string? discountStatus,
+            [FromQuery] string? barangay,
+            [FromQuery] string? city,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryDiscountsAsync(ctx, db, snapshotCache, accountNo, discountStatus, fromDate, toDate, forcePaged: true, ct))
+            QueryDiscountsAsync(ctx, db, snapshotCache, accountNo, discountStatus, barangay, city, fromDate, toDate, forcePaged: true, ct))
             .CacheOutput("PagedList");
 
         group.MapGet("/{id:int}", async (int id, SqlConnectionFactory db, CancellationToken ct) =>
@@ -110,6 +114,8 @@ public static class DiscountsEndpoints
         WatermarkSnapshotCache snapshotCache,
         string? accountNo,
         string? discountStatus,
+        string? barangay,
+        string? city,
         DateTime? fromDate,
         DateTime? toDate,
         bool forcePaged,
@@ -119,6 +125,8 @@ public static class DiscountsEndpoints
         var filter = new SqlFilterBuilder();
         filter.AddEquals("AccountNo", "AccountNo", accountNo);
         filter.AddEquals("DiscountStatus", "DiscountStatus", discountStatus);
+        filter.AddEquals("Barangay", "Barangay", barangay);
+        filter.AddEquals("City", "City", city);
         filter.AddDateRange("createddate", fromDate, toDate);
         filter.AddSearch(paging.Search, "AccountNo", "FullName", "DiscountID", "InvoiceUsed");
 

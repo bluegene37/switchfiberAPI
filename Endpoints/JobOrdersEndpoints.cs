@@ -8,6 +8,7 @@ namespace SwitchReadApi.Endpoints;
 
 public static class JobOrdersEndpoints
 {
+    public const string JobOrdersCacheTag = "joborders";
     private const string TableName = "dbo.JobOrder";
 
     private const string SelectColumns = """
@@ -111,7 +112,8 @@ public static class JobOrdersEndpoints
         ApplicationIdValue AS ApplicationIdValue,
         Vlan AS Vlan,
         createdBy AS CreatedBy,
-        createdDate AS CreatedDate
+        createdDate AS CreatedDate,
+        AssignedTeamId AS AssignedTeamId
         """;
 
     private static readonly IReadOnlyDictionary<string, string> SortAllowlist =
@@ -122,6 +124,7 @@ public static class JobOrdersEndpoints
             ["applicationId"] = "ApplicationId",
             ["status"] = "Status",
             ["onsiteStatus"] = "OnsiteStatus",
+            ["assignedTeamId"] = "AssignedTeamId",
             ["createdDate"] = "createdDate",
             ["modifiedDate"] = "ModifiedDate",
             ["firstName"] = "FirstName",
@@ -139,7 +142,9 @@ public static class JobOrdersEndpoints
 
     private static void MapGroup(RouteGroupBuilder group, bool defaultPaged)
     {
-        var listPolicy = defaultPaged ? "PagedList" : "UnpagedList";
+        var listPolicy = defaultPaged ? "JobOrdersList" : "UnpagedList";
+        var pagedPolicy = defaultPaged ? "JobOrdersList" : "PagedList";
+        var itemPolicy = defaultPaged ? "JobOrdersItem" : "SingleItem";
 
         var baseGet = group.MapGet("/", (
             HttpContext ctx,
@@ -150,14 +155,18 @@ public static class JobOrdersEndpoints
             [FromQuery] string? status,
             [FromQuery] string? onsiteStatus,
             [FromQuery] string? assignedEmail,
+            [FromQuery] int? assignedTeamId,
+            [FromQuery] int? assignedUserId,
+            [FromQuery] string? barangay,
+            [FromQuery] string? city,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, snapshotCache, accountNo, applicationId, status, onsiteStatus, assignedEmail, fromDate, toDate, createdBy: null, forcePaged: defaultPaged, ct));
+            QueryJobOrdersAsync(ctx, db, snapshotCache, accountNo, applicationId, status, onsiteStatus, assignedEmail, assignedTeamId, assignedUserId, barangay, city, fromDate, toDate, createdBy: null, forcePaged: defaultPaged, ct));
 
         if (defaultPaged)
         {
-            baseGet.CacheOutput("PagedList");
+            baseGet.CacheOutput(pagedPolicy);
         }
 
         group.MapGet("/paged", (
@@ -169,11 +178,77 @@ public static class JobOrdersEndpoints
             [FromQuery] string? status,
             [FromQuery] string? onsiteStatus,
             [FromQuery] string? assignedEmail,
+            [FromQuery] int? assignedTeamId,
+            [FromQuery] int? assignedUserId,
+            [FromQuery] string? barangay,
+            [FromQuery] string? city,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, snapshotCache, accountNo, applicationId, status, onsiteStatus, assignedEmail, fromDate, toDate, createdBy: null, forcePaged: true, ct))
-            .CacheOutput("PagedList");
+            QueryJobOrdersAsync(ctx, db, snapshotCache, accountNo, applicationId, status, onsiteStatus, assignedEmail, assignedTeamId, assignedUserId, barangay, city, fromDate, toDate, createdBy: null, forcePaged: true, ct))
+            .CacheOutput(pagedPolicy);
+
+        if (defaultPaged)
+        {
+            group.MapGet("/summary", async (
+                SqlConnectionFactory db,
+                [FromQuery] DateTime? fromDate,
+                [FromQuery] DateTime? toDate,
+                [FromQuery] string? city,
+                [FromQuery] string? barangay,
+                CancellationToken ct) =>
+            {
+                var filter = new SqlFilterBuilder();
+                filter.AddEquals("City", "City", city);
+                filter.AddEquals("Barangay", "Barangay", barangay);
+                filter.AddDateRange("createdDate", fromDate, toDate);
+                var whereSql = filter.BuildWhere();
+
+                await using var conn = db.CreateConnection();
+                await conn.OpenAsync(ct);
+
+                var sql = $"""
+                    SELECT COUNT(*) FROM {TableName} {whereSql};
+
+                    SELECT ISNULL(NULLIF(LTRIM(RTRIM(Status)), N''), N'Unassigned') AS [Key], COUNT(*) AS [Count]
+                    FROM {TableName} {whereSql}
+                    GROUP BY ISNULL(NULLIF(LTRIM(RTRIM(Status)), N''), N'Unassigned')
+                    ORDER BY [Count] DESC;
+
+                    SELECT ISNULL(NULLIF(LTRIM(RTRIM(OnsiteStatus)), N''), N'Unassigned') AS [Key], COUNT(*) AS [Count]
+                    FROM {TableName} {whereSql}
+                    GROUP BY ISNULL(NULLIF(LTRIM(RTRIM(OnsiteStatus)), N''), N'Unassigned')
+                    ORDER BY [Count] DESC;
+
+                    SELECT COALESCE(NULLIF(LTRIM(RTRIM(Choose_Plan)), N''), NULLIF(LTRIM(RTRIM(PlanId)), N''), N'Unassigned') AS [Key], COUNT(*) AS [Count]
+                    FROM {TableName} {whereSql}
+                    GROUP BY COALESCE(NULLIF(LTRIM(RTRIM(Choose_Plan)), N''), NULLIF(LTRIM(RTRIM(PlanId)), N''), N'Unassigned')
+                    ORDER BY [Count] DESC;
+
+                    SELECT ISNULL(NULLIF(LTRIM(RTRIM(City)), N''), N'Unassigned') AS [Key], COUNT(*) AS [Count]
+                    FROM {TableName} {whereSql}
+                    GROUP BY ISNULL(NULLIF(LTRIM(RTRIM(City)), N''), N'Unassigned')
+                    ORDER BY [Count] DESC;
+
+                    SELECT ISNULL(NULLIF(LTRIM(RTRIM(Barangay)), N''), N'Unassigned') AS [Key], COUNT(*) AS [Count]
+                    FROM {TableName} {whereSql}
+                    GROUP BY ISNULL(NULLIF(LTRIM(RTRIM(Barangay)), N''), N'Unassigned')
+                    ORDER BY [Count] DESC;
+                    """;
+
+                using var multi = await conn.QueryMultipleAsync(
+                    new CommandDefinition(sql, filter.Parameters, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));
+
+                var total = await multi.ReadSingleAsync<int>();
+                var byStatus = (await multi.ReadAsync<CountBucketDto>()).AsList();
+                var byOnsiteStatus = (await multi.ReadAsync<CountBucketDto>()).AsList();
+                var byPlan = (await multi.ReadAsync<CountBucketDto>()).AsList();
+                var byCity = (await multi.ReadAsync<CountBucketDto>()).AsList();
+                var byBarangay = (await multi.ReadAsync<CountBucketDto>()).AsList();
+
+                return Results.Ok(new JobOrdersSummaryDto(total, byStatus, byOnsiteStatus, byPlan, byCity, byBarangay));
+            }).CacheOutput(pagedPolicy);
+        }
 
         group.MapGet("/status/{status}", (
             string status,
@@ -181,7 +256,7 @@ public static class JobOrdersEndpoints
             SqlConnectionFactory db,
             WatermarkSnapshotCache snapshotCache,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, snapshotCache, null, null, status, null, null, null, null, null, forcePaged: defaultPaged, ct))
+            QueryJobOrdersAsync(ctx, db, snapshotCache, null, null, status, null, null, null, null, null, null, null, null, null, forcePaged: defaultPaged, ct))
             .CacheOutput(listPolicy);
 
         group.MapGet("/status-assigned", (
@@ -191,7 +266,7 @@ public static class JobOrdersEndpoints
             [FromQuery] string? status,
             [FromQuery] string? assignedEmail,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, snapshotCache, null, null, status, null, assignedEmail, null, null, null, forcePaged: defaultPaged, ct))
+            QueryJobOrdersAsync(ctx, db, snapshotCache, null, null, status, null, assignedEmail, null, null, null, null, null, null, null, forcePaged: defaultPaged, ct))
             .CacheOutput(listPolicy);
 
         group.MapGet("/status-date", (
@@ -202,7 +277,7 @@ public static class JobOrdersEndpoints
             [FromQuery] DateTime? dateFrom,
             [FromQuery] DateTime? dateTo,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, snapshotCache, null, null, status, null, null, dateFrom, dateTo, null, forcePaged: defaultPaged, ct))
+            QueryJobOrdersAsync(ctx, db, snapshotCache, null, null, status, null, null, null, null, null, null, dateFrom, dateTo, null, forcePaged: defaultPaged, ct))
             .CacheOutput(listPolicy);
 
         group.MapGet("/applicationid/{applicationId}", (
@@ -212,7 +287,7 @@ public static class JobOrdersEndpoints
             SqlConnectionFactory db,
             WatermarkSnapshotCache snapshotCache,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, snapshotCache, null, applicationId, null, null, null, null, null, createdBy, forcePaged: defaultPaged, ct))
+            QueryJobOrdersAsync(ctx, db, snapshotCache, null, applicationId, null, null, null, null, null, null, null, null, null, createdBy, forcePaged: defaultPaged, ct))
             .CacheOutput(listPolicy);
 
         group.MapGet("/{id:int}", async (int id, SqlConnectionFactory db, CancellationToken ct) =>
@@ -225,7 +300,7 @@ public static class JobOrdersEndpoints
                 new CommandDefinition(sql, new { Id = id }, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));
 
             return item is null ? Results.NotFound() : Results.Ok(item);
-        }).CacheOutput("SingleItem");
+        }).CacheOutput(itemPolicy);
     }
 
     private static Task<IResult> QueryJobOrdersAsync(
@@ -237,6 +312,10 @@ public static class JobOrdersEndpoints
         string? status,
         string? onsiteStatus,
         string? assignedEmail,
+        int? assignedTeamId,
+        int? assignedUserId,
+        string? barangay,
+        string? city,
         DateTime? fromDate,
         DateTime? toDate,
         int? createdBy,
@@ -251,7 +330,10 @@ public static class JobOrdersEndpoints
         filter.AddEquals("OnsiteStatus", "OnsiteStatus", onsiteStatus);
         filter.AddEquals("AssignedEmail", "AssignedEmail", assignedEmail);
         filter.AddEqualsInt("createdBy", "CreatedBy", createdBy);
+        filter.AddEquals("Barangay", "Barangay", barangay);
+        filter.AddEquals("City", "City", city);
         filter.AddDateRange("createdDate", fromDate, toDate);
+        AssignmentsEndpoints.AddWorkAssignmentFilter(filter, "JOB_ORDER", TableName, "Id", assignedTeamId, assignedUserId);
         filter.AddSearch(paging.Search, "AccountNo", "ApplicationId", "FirstName", "LastName", "ContactNumber", "Username");
 
         var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY Id DESC");

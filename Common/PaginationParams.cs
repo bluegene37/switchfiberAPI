@@ -55,7 +55,8 @@ public static class OrderByHelper
         string? sortBy,
         string? sortDir,
         IReadOnlyDictionary<string, string> allowlist,
-        string defaultOrderSql)
+        string defaultOrderSql,
+        string? tieBreakerColumnSql = null)
     {
         if (string.IsNullOrWhiteSpace(sortBy) || !allowlist.TryGetValue(sortBy.Trim(), out var columnExpr))
         {
@@ -65,6 +66,12 @@ public static class OrderByHelper
         var direction = string.Equals(sortDir?.Trim(), "asc", StringComparison.OrdinalIgnoreCase)
             ? "ASC"
             : "DESC";
+
+        if (!string.IsNullOrWhiteSpace(tieBreakerColumnSql) &&
+            !string.Equals(columnExpr, tieBreakerColumnSql, StringComparison.OrdinalIgnoreCase))
+        {
+            return $"ORDER BY {columnExpr} {direction}, {tieBreakerColumnSql} {direction}";
+        }
 
         return $"ORDER BY {columnExpr} {direction}";
     }

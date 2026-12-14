@@ -69,7 +69,12 @@ public static class BillingDetailsEndpoints
             ["billingStatus"] = "BILLINGSTATUS",
             ["billingDay"] = "BILLINGDAY",
             ["accountBalance"] = "ACCOUNTBALANCE",
-            ["dateInstalled"] = "DATEINSTALLED"
+            ["dateInstalled"] = "DATEINSTALLED",
+            ["plan"] = "[PLAN]",
+            ["barangay"] = "BARANGAY",
+            ["city"] = "CITY",
+            ["lcpNap"] = "LCPNAP",
+            ["modifiedDate"] = "MODIFIEDDATE"
         };
 
     private const string WatermarkSql =
@@ -93,12 +98,24 @@ public static class BillingDetailsEndpoints
             [FromQuery] string? username,
             [FromQuery] string? barangay,
             [FromQuery] string? plan,
+            [FromQuery] string? city,
+            [FromQuery] string? lcpNap,
+            [FromQuery] string? connectionType,
+            [FromQuery] int? billingDay,
+            [FromQuery] DateTime? fromDate,
+            [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryBillingDetailsAsync(ctx, db, snapshotCache, accountNo, status, billingStatus, username, barangay, plan, forcePaged: defaultPaged, ct));
+            QueryBillingDetailsAsync(
+                ctx, db, snapshotCache, accountNo, status, billingStatus, username, barangay, plan,
+                city, lcpNap, connectionType, billingDay, fromDate, toDate, forcePaged: defaultPaged, ct));
 
         if (defaultPaged)
         {
             baseGet.CacheOutput("PagedList");
+        }
+        else
+        {
+            baseGet.CacheOutput("V1QueryOnly");
         }
 
         group.MapGet("/paged", (
@@ -111,9 +128,70 @@ public static class BillingDetailsEndpoints
             [FromQuery] string? username,
             [FromQuery] string? barangay,
             [FromQuery] string? plan,
+            [FromQuery] string? city,
+            [FromQuery] string? lcpNap,
+            [FromQuery] string? connectionType,
+            [FromQuery] int? billingDay,
+            [FromQuery] DateTime? fromDate,
+            [FromQuery] DateTime? toDate,
             CancellationToken ct) =>
-            QueryBillingDetailsAsync(ctx, db, snapshotCache, accountNo, status, billingStatus, username, barangay, plan, forcePaged: true, ct))
+            QueryBillingDetailsAsync(
+                ctx, db, snapshotCache, accountNo, status, billingStatus, username, barangay, plan,
+                city, lcpNap, connectionType, billingDay, fromDate, toDate, forcePaged: true, ct))
             .CacheOutput("PagedList");
+
+        if (defaultPaged)
+        {
+            group.MapGet("/summary", async (SqlConnectionFactory db, CancellationToken ct) =>
+            {
+                await using var conn = db.CreateConnection();
+                await conn.OpenAsync(ct);
+
+                var sql = $"""
+                    SELECT
+                        COUNT(*) AS TotalSubscribers,
+                        CAST(ISNULL(SUM(ISNULL(ACCOUNTBALANCE, 0)), 0) AS decimal(18,2)) AS TotalAccountBalance
+                    FROM {TableName};
+
+                    SELECT ISNULL(NULLIF(LTRIM(RTRIM(STATUS)), ''), 'Unassigned') AS [Key], COUNT(*) AS [Count]
+                    FROM {TableName}
+                    GROUP BY ISNULL(NULLIF(LTRIM(RTRIM(STATUS)), ''), 'Unassigned')
+                    ORDER BY [Count] DESC;
+
+                    SELECT ISNULL(NULLIF(LTRIM(RTRIM(BILLINGSTATUS)), ''), 'Unassigned') AS [Key], COUNT(*) AS [Count]
+                    FROM {TableName}
+                    GROUP BY ISNULL(NULLIF(LTRIM(RTRIM(BILLINGSTATUS)), ''), 'Unassigned')
+                    ORDER BY [Count] DESC;
+
+                    SELECT ISNULL(NULLIF(LTRIM(RTRIM([PLAN])), ''), 'Unassigned') AS [Key], COUNT(*) AS [Count]
+                    FROM {TableName}
+                    GROUP BY ISNULL(NULLIF(LTRIM(RTRIM([PLAN])), ''), 'Unassigned')
+                    ORDER BY [Count] DESC;
+
+                    SELECT ISNULL(NULLIF(LTRIM(RTRIM(BARANGAY)), ''), 'Unassigned') AS [Key], COUNT(*) AS [Count]
+                    FROM {TableName}
+                    GROUP BY ISNULL(NULLIF(LTRIM(RTRIM(BARANGAY)), ''), 'Unassigned')
+                    ORDER BY [Count] DESC;
+                    """;
+
+                using var multi = await conn.QueryMultipleAsync(
+                    new CommandDefinition(sql, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));
+
+                var totals = await multi.ReadSingleAsync<BillingTotalsRow>();
+                var byStatus = (await multi.ReadAsync<CountBucketDto>()).AsList();
+                var byBillingStatus = (await multi.ReadAsync<CountBucketDto>()).AsList();
+                var byPlan = (await multi.ReadAsync<CountBucketDto>()).AsList();
+                var byBarangay = (await multi.ReadAsync<CountBucketDto>()).AsList();
+
+                return Results.Ok(new BillingDetailsSummaryDto(
+                    totals.TotalSubscribers,
+                    totals.TotalAccountBalance,
+                    byStatus,
+                    byBillingStatus,
+                    byPlan,
+                    byBarangay));
+            }).CacheOutput("PagedList");
+        }
 
         group.MapGet("/{id:int}", async (int id, SqlConnectionFactory db, CancellationToken ct) =>
         {
@@ -138,6 +216,12 @@ public static class BillingDetailsEndpoints
         string? username,
         string? barangay,
         string? plan,
+        string? city,
+        string? lcpNap,
+        string? connectionType,
+        int? billingDay,
+        DateTime? fromDate,
+        DateTime? toDate,
         bool forcePaged,
         CancellationToken ct)
     {
@@ -149,9 +233,14 @@ public static class BillingDetailsEndpoints
         filter.AddEquals("USERNAME", "Username", username);
         filter.AddEquals("BARANGAY", "Barangay", barangay);
         filter.AddEquals("[PLAN]", "Plan", plan);
-        filter.AddSearch(paging.Search, "ACCOUNTNO", "FULLNAME", "USERNAME", "CONTACTNUMBER", "[ROUTER/MODEMSN]");
+        filter.AddEquals("CITY", "City", city);
+        filter.AddEquals("LCPNAP", "LcpNap", lcpNap);
+        filter.AddEquals("CONNECTIONTYPE", "ConnectionType", connectionType);
+        filter.AddEqualsInt("BILLINGDAY", "BillingDay", billingDay);
+        filter.AddDateRange("DATEINSTALLED", fromDate, toDate);
+        filter.AddSearch(paging.Search, "ACCOUNTNO", "FULLNAME", "USERNAME", "CONTACTNUMBER", "[ROUTER/MODEMSN]", "IP");
 
-        var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY ID DESC");
+        var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY ID DESC", tieBreakerColumnSql: "ID");
 
         // Unpaginated GET /api/BillingDetails returns { "billingDetails": [...] } to match App.Api.dll
         return ReadQueryExecutor.ExecuteListAsync<BillingDetailDto>(
@@ -168,6 +257,13 @@ public static class BillingDetailsEndpoints
             snapshotCache: snapshotCache,
             cacheKey: "BillingDetails",
             watermarkSql: WatermarkSql,
+            keyColumnSql: "ID",
             ct: ct);
+    }
+
+    private sealed class BillingTotalsRow
+    {
+        public int TotalSubscribers { get; set; }
+        public decimal TotalAccountBalance { get; set; }
     }
 }

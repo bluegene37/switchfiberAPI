@@ -48,3 +48,11 @@ public sealed class BillingDetailDto
     public string? AddressCoordinates { get; set; }
     public string? ReferrersAccountNumber { get; set; }
 }
+
+public sealed record BillingDetailsSummaryDto(
+    int TotalSubscribers,
+    decimal TotalAccountBalance,
+    IReadOnlyList<CountBucketDto> ByStatus,
+    IReadOnlyList<CountBucketDto> ByBillingStatus,
+    IReadOnlyList<CountBucketDto> ByPlan,
+    IReadOnlyList<CountBucketDto> ByBarangay);
