@@ -1,0 +1,105 @@
+{
+  "introText": "apply between Switch Internet Services Co. (\"Switch Fiber\", \"we\", \"us\") and the subscriber named above (\"you\").",
+  "numberedClauses": [
+    {
+      "prefixBold": "1. ",
+      "text": "Switch Internet Services Co. delivers Fiber To The Home (FTTH) internet service with at least 50% minimum speed and 90% service reliability.",
+      "isBullet": false
+    },
+    {
+      "prefixBold": "2. ",
+      "text": "The subscriber agrees to settle the applicable Cashout Fee for the chosen plan and commits to a TWELVE (12) MONTH LOCK-IN PERIOD.",
+      "isBullet": false
+    },
+    {
+      "prefixBold": "3. ",
+      "text": "Any Cashout payment made may be applied toward the final bill upon completing the twelve (12) month contract term.",
+      "isBullet": false
+    },
+    {
+      "prefixBold": "4. ",
+      "text": "Failure to complete the lock-in period incurs an Early Termination Fee equal to the remaining contract months multiplied by the monthly plan fee, plus the balance of equipment cost.",
+      "isBullet": false
+    },
+    {
+      "prefixBold": "5. ",
+      "text": "Monthly charges are due on or before the 30th of each month. A Statement of Account (SOA) is sent seven (7) days before due date; unpaid accounts receive an overdue SMS notice and are automatically disconnected on the 3rd day after two (2) consecutive days without action.",
+      "isBullet": false
+    },
+    {
+      "prefixBold": "6. ",
+      "text": "Subscriptions continuing beyond the initial twelve (12) month lock-in period without a formal disconnection request automatically convert to month-to-month billing at the regular monthly rate until cancelled.",
+      "isBullet": false
+    },
+    {
+      "prefixBold": "7. ",
+      "text": "Early cancellation within the twelve (12) month lock-in requires payment of the Pre-Termination Fee (Monthly Plan Amount x Remaining Months in Lock-in Period).",
+      "isBullet": false
+    },
+    {
+      "prefixBold": "8. ",
+      "text": "Termination becomes effective only upon written disconnection request, full settlement of outstanding balances, and return of all Switch Fiber-owned equipment. Unreturned equipment or unpaid balances remain billable.",
+      "isBullet": false
+    },
+    {
+      "prefixBold": "9. ",
+      "text": "Modems, routers, and switches provided for installation remain Company property and are not included in your monthly fee. All hardware and peripherals must be returned upon termination; Switch Fiber may retrieve pulled-out equipment within one (1) week after disconnection. Reconnection after pullout carries a P300.00 fee.",
+      "isBullet": false
+    },
+    {
+      "prefixBold": "10. ",
+      "text": "A service fee of P150.00 applies to modem resets requiring technical assistance.",
+      "isBullet": false
+    },
+    {
+      "prefixBold": "11. ",
+      "text": "Damage to Switch Internet Services Co. equipment caused by misuse or negligence will incur corresponding repair or replacement penalties.",
+      "isBullet": false
+    },
+    {
+      "prefixBold": "12. ",
+      "text": "Tampering with Switch Fiber equipment or network services is strictly prohibited and may result in immediate service termination.",
+      "isBullet": false
+    },
+    {
+      "prefixBold": "13. ",
+      "text": "Unauthorized reselling of bandwidth is prohibited. Detected resellers are subject to automatic disconnection and equipment retrieval.",
+      "isBullet": false
+    }
+  ],
+  "bulletSections": [
+    {
+      "prefixBold": "LIMITATIONS OF LIABILITY. ",
+      "text": "Switch Fiber provides connectivity on an as-available basis and is not liable for indirect losses, data loss, or service interruptions caused by force majeure, power outages, upstream failures, or user-side hardware issues.",
+      "isBullet": true
+    },
+    {
+      "prefixBold": "INDEMNITY. ",
+      "text": "You agree to hold Switch Fiber harmless against claims, damages, or expenses arising from: (a) violation of these terms, (b) infringement of third-party rights, or (c) content or activity transmitted over your subscription.",
+      "isBullet": true
+    },
+    {
+      "prefixBold": "PRIVACY. ",
+      "text": "Subscribers are responsible for safeguarding account credentials, passwords, and local network access, and consent to Switch Internet Services Co. processing subscriber records in accordance with its Privacy Policy.",
+      "isBullet": true
+    },
+    {
+      "prefixBold": "EXCESSIVE USAGE. ",
+      "text": "Switch Fiber may apply network management if traffic patterns exceed fair residential thresholds or negatively affect network stability for other subscribers.",
+      "isBullet": true
+    },
+    {
+      "prefixBold": "TRANSFER OF ACCOUNT. ",
+      "text": "Accounts and subscriptions are non-transferable without prior written approval from Switch Fiber.",
+      "isBullet": true
+    },
+    {
+      "prefixBold": "RELOCATION. ",
+      "text": "Relocation requests require written notice or hotline coordination 2-3 days prior to the target date, proof of billing at the new address, and zero past-due balance. Approved relocations incur a P1,500.00 service charge and are ineligible for rebates.",
+      "isBullet": true
+    }
+  ],
+  "assistanceHeading": "ADDITIONAL ASSISTANCE",
+  "assistanceBody": "For billing or service inquiries, contact Customer Service at 09154077565 / 09154077555 or visit www.switchfiber.ph and fb.com/switchfiberph.",
+  "conformeLine": "By signing below, I acknowledge that I have read, understood, and agreed to the Switch Internet Services Co. Subscription Terms and Conditions."
+}

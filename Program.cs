@@ -6,6 +6,7 @@ using Dapper;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.ResponseCompression;
 using Microsoft.OpenApi;
+using QuestPDF.Infrastructure;
 using Scalar.AspNetCore;
 using SwitchReadApi.Audit;
 using SwitchReadApi.Common;
@@ -13,6 +14,8 @@ using SwitchReadApi.Configuration;
 using SwitchReadApi.Data;
 using SwitchReadApi.Endpoints;
 using SwitchReadApi.Services;
+
+QuestPDF.Settings.License = LicenseType.Community;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -33,6 +36,8 @@ builder.Services.AddSingleton<AuditUserCache>();
 builder.Services.AddSingleton<AuditWriter>();
 builder.Services.AddSingleton<ServiceOrderImageStorage>();
 builder.Services.AddHttpClient<ResendEmailService>();
+builder.Services.AddSingleton<JobOrderContractPdfService>();
+builder.Services.AddSingleton<JobOrderWorkflowService>();
 builder.Services.AddSingleton<CdcAuditCollectorService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<CdcAuditCollectorService>());
 builder.Services.AddProblemDetails();
@@ -97,6 +102,18 @@ builder.Services.AddOutputCache(options =>
     options.AddPolicy("WorkClocksList", new ReadOutputCachePolicy(
         TimeSpan.FromSeconds(10),
         tag: WorkClocksEndpoints.WorkClocksCacheTag));
+    options.AddPolicy("BillingDetailsList", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(cachingOptions.PagedTtlSeconds),
+        tag: BillingDetailsEndpoints.BillingDetailsCacheTag));
+    options.AddPolicy("BillingDetailsItem", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(cachingOptions.SingleItemTtlSeconds),
+        tag: BillingDetailsEndpoints.BillingDetailsCacheTag));
+    options.AddPolicy("RadiusUserList", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(cachingOptions.PagedTtlSeconds),
+        tag: RadiusUserEndpoints.RadiusUserCacheTag));
+    options.AddPolicy("RadiusUserItem", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(cachingOptions.SingleItemTtlSeconds),
+        tag: RadiusUserEndpoints.RadiusUserCacheTag));
 });
 
 var corsOptions = builder.Configuration.GetSection(CorsOptions.SectionName).Get<CorsOptions>() ?? new CorsOptions();

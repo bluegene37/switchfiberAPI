@@ -1,5 +1,6 @@
 using System.Data;
 using System.Diagnostics;
+using System.Globalization;
 using Dapper;
 using Microsoft.AspNetCore.OutputCaching;
 using Microsoft.Data.SqlClient;
@@ -7,6 +8,7 @@ using Microsoft.Extensions.Options;
 using SwitchReadApi.Configuration;
 using SwitchReadApi.Data;
 using SwitchReadApi.Models;
+using SwitchReadApi.Services;
 
 namespace SwitchReadApi.Audit;
 
@@ -27,6 +29,7 @@ public sealed class CdcAuditCollectorService : BackgroundService
     private readonly AuditWriter _writer;
     private readonly AuditUserCache _userCache;
     private readonly IOutputCacheStore _outputCacheStore;
+    private readonly JobOrderWorkflowService _jobOrderWorkflow;
     private readonly AuditOptions _options;
     private readonly ILogger<CdcAuditCollectorService> _logger;
 
@@ -45,6 +48,7 @@ public sealed class CdcAuditCollectorService : BackgroundService
         AuditWriter writer,
         AuditUserCache userCache,
         IOutputCacheStore outputCacheStore,
+        JobOrderWorkflowService jobOrderWorkflow,
         IOptions<AuditOptions> options,
         ILogger<CdcAuditCollectorService> logger)
     {
@@ -52,6 +56,7 @@ public sealed class CdcAuditCollectorService : BackgroundService
         _writer = writer;
         _userCache = userCache;
         _outputCacheStore = outputCacheStore;
+        _jobOrderWorkflow = jobOrderWorkflow;
         _options = options.Value;
         _logger = logger;
     }
@@ -384,6 +389,10 @@ public sealed class CdcAuditCollectorService : BackgroundService
             return new BatchProcessResult(false, false, 0, cp.LastLsn, cp.LastSeqVal);
         }
 
+        var isJobOrderEntity = string.Equals(spec.EntityName, "JobOrder", StringComparison.OrdinalIgnoreCase);
+        var subscriberSyncIds = isJobOrderEntity ? new HashSet<int>() : null;
+        var contractTriggerIds = isJobOrderEntity ? new HashSet<int>() : null;
+
         var inserts = new List<AuditLogInsert>(events.Count);
         foreach (var ev in events)
         {
@@ -394,12 +403,22 @@ public sealed class CdcAuditCollectorService : BackgroundService
                 {
                     inserts.Add(await BuildAuditInsertAsync(spec, "UPDATE", ev.AfterUpdate, ev, diff, ct));
                 }
+
+                if (isJobOrderEntity)
+                {
+                    CollectJobOrderTriggers(spec.PkColumn, ev.BeforeUpdate, ev.AfterUpdate, subscriberSyncIds!, contractTriggerIds!);
+                }
             }
 
             foreach (var insRow in ev.Inserts)
             {
                 var diff = AuditWriter.BuildChangesJson(null, insRow, "CREATE");
                 inserts.Add(await BuildAuditInsertAsync(spec, "CREATE", insRow, ev, diff, ct));
+
+                if (isJobOrderEntity)
+                {
+                    CollectJobOrderTriggers(spec.PkColumn, beforeRow: null, afterRow: insRow, subscriberSyncIds!, contractTriggerIds!);
+                }
             }
 
             foreach (var delRow in ev.Deletes)
@@ -423,12 +442,87 @@ public sealed class CdcAuditCollectorService : BackgroundService
             ct);
         await tx.CommitAsync(ct);
 
+        if (isJobOrderEntity)
+        {
+            await RunJobOrderPostCommitWorkflowsAsync(subscriberSyncIds!, contractTriggerIds!, ct);
+        }
+
         return new BatchProcessResult(
             HadEvents: true,
             MayHaveMore: events.Count >= batchSize,
             InsertedCount: insertedCount,
             MaxLsn: lastEv.StartLsn,
             MaxSeqVal: lastEv.SeqVal);
+    }
+
+    private static void CollectJobOrderTriggers(
+        string pkColumn,
+        IReadOnlyDictionary<string, object?>? beforeRow,
+        IReadOnlyDictionary<string, object?> afterRow,
+        HashSet<int> subscriberSyncIds,
+        HashSet<int> contractTriggerIds)
+    {
+        if (!AuditEntityRegistry.TryGetNonEmptyString(afterRow, pkColumn, out var pkStr) ||
+            !int.TryParse(pkStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var joId) ||
+            joId <= 0)
+        {
+            return;
+        }
+
+        var beforeStatus = beforeRow is not null && AuditEntityRegistry.TryGetNonEmptyString(beforeRow, "Status", out var bs)
+            ? bs
+            : null;
+        var afterStatus = AuditEntityRegistry.TryGetNonEmptyString(afterRow, "Status", out var asVal)
+            ? asVal
+            : null;
+
+        if (string.IsNullOrWhiteSpace(afterStatus) ||
+            string.Equals(beforeStatus?.Trim(), afterStatus.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        if (string.Equals(afterStatus.Trim(), "Activated", StringComparison.OrdinalIgnoreCase))
+        {
+            subscriberSyncIds.Add(joId);
+        }
+
+        if (JobOrderWorkflowService.IsContractEligibleStatus(afterStatus))
+        {
+            contractTriggerIds.Add(joId);
+        }
+    }
+
+    private async Task RunJobOrderPostCommitWorkflowsAsync(
+        HashSet<int> subscriberSyncIds,
+        HashSet<int> contractTriggerIds,
+        CancellationToken ct)
+    {
+        var systemActor = new ResolvedAuditActor(null, null, "CDC Workflow");
+
+        foreach (var joId in subscriberSyncIds)
+        {
+            try
+            {
+                await _jobOrderWorkflow.EnsureSubscriberForActivatedJobOrderAsync(joId, systemActor, "SYSTEM_JOB", ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "CDC post-commit subscriber sync failed for JobOrder {JobOrderId}.", joId);
+            }
+        }
+
+        foreach (var joId in contractTriggerIds)
+        {
+            try
+            {
+                await _jobOrderWorkflow.SendContractEmailAsync(joId, force: false, systemActor, "SYSTEM_JOB", ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "CDC post-commit contract email failed for JobOrder {JobOrderId}.", joId);
+            }
+        }
     }
 
     private async Task<AuditLogInsert> BuildAuditInsertAsync(

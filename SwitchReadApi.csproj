@@ -12,7 +12,17 @@
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.5" />
     <PackageReference Include="Microsoft.Data.SqlClient" Version="7.1.2" />
     <PackageReference Include="Microsoft.OpenApi" Version="2.7.6" />
+    <PackageReference Include="QuestPDF" Version="2025.12.4" />
     <PackageReference Include="Scalar.AspNetCore" Version="2.12.20" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Update="Assets\contract-terms.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Assets\switchfiber-logo.png">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
 
 </Project>

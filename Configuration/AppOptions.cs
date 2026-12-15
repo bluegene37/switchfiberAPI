@@ -46,7 +46,28 @@ public sealed class ImagesOptions
     public const string SectionName = "Images";
 
     public string ServiceOrderRootFolder { get; set; } = string.Empty;
+    public string JobOrderRootFolder { get; set; } = string.Empty;
     public long MaxFileSizeBytes { get; set; } = 15L * 1024L * 1024L;
+
+    public string ResolveJobOrderRootFolder()
+    {
+        if (!string.IsNullOrWhiteSpace(JobOrderRootFolder))
+        {
+            return JobOrderRootFolder.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(ServiceOrderRootFolder))
+        {
+            var trimmed = ServiceOrderRootFolder.Trim().TrimEnd('\\', '/');
+            var parent = Directory.GetParent(trimmed);
+            if (parent is not null)
+            {
+                return Path.Combine(parent.FullName, "JobOrder");
+            }
+        }
+
+        return string.Empty;
+    }
 }
 
 public sealed class ResendOptions

@@ -20,6 +20,10 @@ public sealed record EmailNotificationResult(
     public string HeaderValue => Sent ? "sent" : Attempted ? "failed" : "skipped";
 }
 
+public sealed record ResendEmailAttachment(
+    [property: JsonPropertyName("filename")] string Filename,
+    [property: JsonPropertyName("content")] string Content);
+
 public sealed class ResendEmailService
 {
     private readonly HttpClient _httpClient;
@@ -79,13 +83,58 @@ public sealed class ResendEmailService
             <p>Regards,<br/>SwitchFiber Support</p>
             """;
 
-        return SendAsync(order.EmailAddress, subject, html, ct);
+        return SendAsync(order.EmailAddress, subject, html, ct: ct);
     }
+
+    public Task<EmailNotificationResult> SendJobOrderContractAsync(
+        string? toEmail,
+        string subscriberName,
+        string? accountOrAppRef,
+        string? planDisplay,
+        byte[] pdfBytes,
+        string pdfFilename,
+        CancellationToken ct)
+    {
+        var encodedName = WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(subscriberName) ? "Valued Subscriber" : subscriberName.Trim());
+        var encodedRef = WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(accountOrAppRef) ? "N/A" : accountOrAppRef.Trim());
+        var encodedPlan = WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(planDisplay) ? "SwitchFiber Internet Plan" : planDisplay.Trim());
+
+        var subject = string.IsNullOrWhiteSpace(accountOrAppRef)
+            ? "Your SwitchFiber Subscription Agreement"
+            : $"Your SwitchFiber Subscription Agreement ({accountOrAppRef.Trim()})";
+
+        var html = $"""
+            <p>Dear {encodedName},</p>
+            <p>Thank you for choosing <strong>SwitchFiber</strong>! Your internet installation has been completed.</p>
+            <p>Attached to this email is your official <strong>Subscription Agreement &amp; Terms and Conditions</strong> PDF copy for your records:</p>
+            <ul>
+              <li><strong>Reference / Account No.:</strong> {encodedRef}</li>
+              <li><strong>Selected Plan:</strong> {encodedPlan}</li>
+            </ul>
+            <p>If you have any questions or concerns, please contact our customer service at <strong>09154077565 / 09154077555</strong> or visit <strong>www.switchfiber.ph</strong>.</p>
+            <p>Regards,<br/>SwitchFiber Support</p>
+            """;
+
+        var attachments = new List<ResendEmailAttachment>
+        {
+            new(pdfFilename, Convert.ToBase64String(pdfBytes))
+        };
+
+        return SendAsync(toEmail, subject, html, attachments, ct);
+    }
+
+    public Task<EmailNotificationResult> SendAsync(
+        string? toEmail,
+        string subject,
+        string html,
+        CancellationToken ct) =>
+        SendAsync(toEmail, subject, html, attachments: null, ct);
 
     public async Task<EmailNotificationResult> SendAsync(
         string? toEmail,
         string subject,
         string html,
+        IReadOnlyList<ResendEmailAttachment>? attachments,
         CancellationToken ct)
     {
         if (!_options.Enabled || string.IsNullOrWhiteSpace(_options.ApiKey))
@@ -139,7 +188,8 @@ public sealed class ResendEmailService
                 From: fromDisplay,
                 To: [trimmedTo],
                 Subject: subject,
-                Html: html));
+                Html: html,
+                Attachments: attachments is { Count: > 0 } ? attachments : null));
 
             using var resp = await _httpClient.SendAsync(req, linkedCts.Token);
             if (resp.IsSuccessStatusCode)
@@ -193,7 +243,8 @@ public sealed class ResendEmailService
         [property: JsonPropertyName("from")] string From,
         [property: JsonPropertyName("to")] string[] To,
         [property: JsonPropertyName("subject")] string Subject,
-        [property: JsonPropertyName("html")] string Html);
+        [property: JsonPropertyName("html")] string Html,
+        [property: JsonPropertyName("attachments"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<ResendEmailAttachment>? Attachments = null);
 
     private sealed record ResendSendResponse(
         [property: JsonPropertyName("id")] string? Id);

@@ -8,6 +8,7 @@ namespace SwitchReadApi.Endpoints;
 
 public static class BillingDetailsEndpoints
 {
+    public const string BillingDetailsCacheTag = "billingdetails";
     private const string TableName = "dbo.BILLING_DETAILS";
 
     private const string SelectColumns = """
@@ -88,6 +89,9 @@ public static class BillingDetailsEndpoints
 
     private static void MapGroup(RouteGroupBuilder group, bool defaultPaged)
     {
+        var listPolicy = defaultPaged ? "BillingDetailsList" : "PagedList";
+        var itemPolicy = defaultPaged ? "BillingDetailsItem" : "SingleItem";
+
         var baseGet = group.MapGet("/", (
             HttpContext ctx,
             SqlConnectionFactory db,
@@ -111,7 +115,7 @@ public static class BillingDetailsEndpoints
 
         if (defaultPaged)
         {
-            baseGet.CacheOutput("PagedList");
+            baseGet.CacheOutput(listPolicy);
         }
         else
         {
@@ -138,7 +142,7 @@ public static class BillingDetailsEndpoints
             QueryBillingDetailsAsync(
                 ctx, db, snapshotCache, accountNo, status, billingStatus, username, barangay, plan,
                 city, lcpNap, connectionType, billingDay, fromDate, toDate, forcePaged: true, ct))
-            .CacheOutput("PagedList");
+            .CacheOutput(listPolicy);
 
         if (defaultPaged)
         {
@@ -190,7 +194,7 @@ public static class BillingDetailsEndpoints
                     byBillingStatus,
                     byPlan,
                     byBarangay));
-            }).CacheOutput("PagedList");
+            }).CacheOutput(listPolicy);
         }
 
         group.MapGet("/{id:int}", async (int id, SqlConnectionFactory db, CancellationToken ct) =>
@@ -203,7 +207,7 @@ public static class BillingDetailsEndpoints
                 new CommandDefinition(sql, new { Id = id }, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));
 
             return item is null ? Results.NotFound() : Results.Ok(item);
-        }).CacheOutput("SingleItem");
+        }).CacheOutput(itemPolicy);
     }
 
     private static Task<IResult> QueryBillingDetailsAsync(

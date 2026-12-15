@@ -1,0 +1,944 @@
+using System.Collections.Concurrent;
+using System.Data;
+using System.Globalization;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Dapper;
+using Microsoft.AspNetCore.OutputCaching;
+using Microsoft.Data.SqlClient;
+using SwitchReadApi.Audit;
+using SwitchReadApi.Common;
+using SwitchReadApi.Data;
+using SwitchReadApi.Endpoints;
+
+namespace SwitchReadApi.Services;
+
+public sealed record ContractEmailTriggerResult(
+    bool Found,
+    bool Attempted,
+    bool Sent,
+    bool AlreadySent,
+    string? RecipientEmail,
+    string? MessageId,
+    string? ContractLink,
+    string? SkippedReason,
+    string? Error)
+{
+    public string HeaderValue => Sent ? "sent" : Attempted ? "failed" : "skipped";
+}
+
+public sealed record ActivatedSubscriberSyncResult(
+    bool Found,
+    bool Synced,
+    int JobOrderId,
+    int? BillingDetailsId,
+    string? AccountNo,
+    string? Username,
+    string? PlanName,
+    bool BillingCreated,
+    bool RadiusCreated,
+    string? SkippedReason,
+    string? Error);
+
+public sealed record GeneratedContractPdfResult(
+    bool Found,
+    byte[]? PdfBytes,
+    string? FileName,
+    string? RecipientEmail,
+    string? SubscriberName,
+    string? AccountOrRef,
+    string? PlanDisplay);
+
+public sealed class JobOrderWorkflowService
+{
+    private readonly ConcurrentDictionary<int, SemaphoreSlim> _joLocks = new();
+    private readonly SqlConnectionFactory _db;
+    private readonly JobOrderContractPdfService _pdfService;
+    private readonly ResendEmailService _emailService;
+    private readonly WatermarkSnapshotCache _snapshotCache;
+    private readonly IOutputCacheStore _outputCacheStore;
+    private readonly AuditWriter _auditWriter;
+    private readonly ILogger<JobOrderWorkflowService> _logger;
+
+    public JobOrderWorkflowService(
+        SqlConnectionFactory db,
+        JobOrderContractPdfService pdfService,
+        ResendEmailService emailService,
+        WatermarkSnapshotCache snapshotCache,
+        IOutputCacheStore outputCacheStore,
+        AuditWriter auditWriter,
+        ILogger<JobOrderWorkflowService> logger)
+    {
+        _db = db;
+        _pdfService = pdfService;
+        _emailService = emailService;
+        _snapshotCache = snapshotCache;
+        _outputCacheStore = outputCacheStore;
+        _auditWriter = auditWriter;
+        _logger = logger;
+    }
+
+    public async Task<GeneratedContractPdfResult> GenerateContractPdfAsync(int jobOrderId, CancellationToken ct)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct);
+
+        var jo = await LoadJobOrderAsync(conn, jobOrderId, ct);
+        if (jo is null)
+        {
+            return new GeneratedContractPdfResult(false, null, null, null, null, null, null);
+        }
+
+        var context = await BuildContractContextAsync(conn, jo, ct);
+        var pdfBytes = _pdfService.GeneratePdf(context.ContractData);
+        var fileName = JobOrderContractPdfService.BuildPdfFilename(context.ContractData);
+
+        return new GeneratedContractPdfResult(
+            Found: true,
+            PdfBytes: pdfBytes,
+            FileName: fileName,
+            RecipientEmail: context.ContractData.EmailAddress,
+            SubscriberName: JobOrderContractPdfService.BuildPrintedFullName(
+                context.ContractData.FirstName,
+                context.ContractData.MiddleName,
+                context.ContractData.LastName),
+            AccountOrRef: !string.IsNullOrWhiteSpace(context.ContractData.AccountNo)
+                ? context.ContractData.AccountNo
+                : context.ContractData.ApplicationId,
+            PlanDisplay: context.PlanDisplay);
+    }
+
+    public async Task<ContractEmailTriggerResult> SendContractEmailAsync(
+        int jobOrderId,
+        bool force,
+        ResolvedAuditActor actor,
+        string source,
+        CancellationToken ct)
+    {
+        var gate = _joLocks.GetOrAdd(jobOrderId, static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try
+        {
+            await using var conn = _db.CreateWriteConnection();
+            await conn.OpenAsync(ct);
+
+            var jo = await LoadJobOrderAsync(conn, jobOrderId, ct);
+            if (jo is null)
+            {
+                return new ContractEmailTriggerResult(
+                    Found: false, Attempted: false, Sent: false, AlreadySent: false,
+                    RecipientEmail: null, MessageId: null, ContractLink: null,
+                    SkippedReason: $"Job Order {jobOrderId} not found.", Error: null);
+            }
+
+            if (!force && !IsContractEligibleStatus(jo.Status))
+            {
+                return new ContractEmailTriggerResult(
+                    Found: true, Attempted: false, Sent: false, AlreadySent: false,
+                    RecipientEmail: null, MessageId: null, ContractLink: jo.ContractLink,
+                    SkippedReason: "Job Order status is not Completed or Activated.", Error: null);
+            }
+
+            if (!force &&
+                !string.IsNullOrWhiteSpace(jo.ContractLink) &&
+                jo.ContractLink.Trim().StartsWith("emailed:", StringComparison.OrdinalIgnoreCase))
+            {
+                return new ContractEmailTriggerResult(
+                    Found: true, Attempted: false, Sent: false, AlreadySent: true,
+                    RecipientEmail: FirstNonEmpty(jo.ApplicantEmailAddress, jo.EmailAddress),
+                    MessageId: null,
+                    ContractLink: jo.ContractLink,
+                    SkippedReason: "Contract email already sent.",
+                    Error: null);
+            }
+
+            var context = await BuildContractContextAsync(conn, jo, ct);
+            var recipient = FirstNonEmpty(jo.ApplicantEmailAddress, jo.EmailAddress);
+            if (string.IsNullOrWhiteSpace(recipient))
+            {
+                return new ContractEmailTriggerResult(
+                    Found: true, Attempted: false, Sent: false, AlreadySent: false,
+                    RecipientEmail: null, MessageId: null, ContractLink: jo.ContractLink,
+                    SkippedReason: "No subscriber email address on Job Order.", Error: null);
+            }
+
+            var pdfBytes = _pdfService.GeneratePdf(context.ContractData);
+            var fileName = JobOrderContractPdfService.BuildPdfFilename(context.ContractData);
+            var subscriberName = JobOrderContractPdfService.BuildPrintedFullName(
+                context.ContractData.FirstName,
+                context.ContractData.MiddleName,
+                context.ContractData.LastName);
+            var accountOrRef = FirstNonEmpty(context.ContractData.AccountNo, context.ContractData.ApplicationId, $"JO-{jo.Id}");
+
+            var sendResult = await _emailService.SendJobOrderContractAsync(
+                recipient,
+                subscriberName,
+                accountOrRef,
+                context.PlanDisplay,
+                pdfBytes,
+                fileName,
+                ct);
+
+            string? updatedLink = jo.ContractLink;
+            if (sendResult.Sent)
+            {
+                var rawMarker = $"emailed:{DateTime.UtcNow:O}|{sendResult.MessageId ?? "ok"}";
+                updatedLink = rawMarker.Length > 255 ? rawMarker[..255] : rawMarker;
+
+                const string updateSql = "UPDATE dbo.JobOrder SET ContractLink = @ContractLink WHERE Id = @Id;";
+                await conn.ExecuteAsync(new CommandDefinition(
+                    updateSql,
+                    new { Id = jo.Id, ContractLink = updatedLink },
+                    commandTimeout: _db.CommandTimeoutSeconds,
+                    cancellationToken: ct));
+
+                await InvalidateCachesAsync(evictJobOrders: true, evictSubscribers: false, ct);
+
+                await _auditWriter.WriteDirectAsync(
+                    new AuditLogInsert(
+                        EntityName: "JobOrder",
+                        RecordId: jo.Id.ToString(CultureInfo.InvariantCulture),
+                        RecordKey: jo.ApplicationId,
+                        SecondaryKey: jo.AccountNo,
+                        Action: "CONTRACT_EMAILED",
+                        ChangedFields: "ContractLink",
+                        ChangesJson: JsonSerializer.Serialize(new Dictionary<string, object?>
+                        {
+                            ["ContractLink"] = new { old = jo.ContractLink, @new = updatedLink }
+                        }),
+                        ActorId: actor.ActorId,
+                        ActorEmail: actor.ActorEmail,
+                        ActorName: actor.ActorName,
+                        Source: source,
+                        IpAddress: null,
+                        UserAgent: null,
+                        OccurredAtUtc: DateTime.UtcNow,
+                        CaptureMethod: "API_V2"),
+                    ct);
+            }
+
+            return new ContractEmailTriggerResult(
+                Found: true,
+                Attempted: sendResult.Attempted,
+                Sent: sendResult.Sent,
+                AlreadySent: false,
+                RecipientEmail: recipient,
+                MessageId: sendResult.MessageId,
+                ContractLink: updatedLink,
+                SkippedReason: sendResult.SkippedReason,
+                Error: sendResult.Error);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    public async Task<ActivatedSubscriberSyncResult> EnsureSubscriberForActivatedJobOrderAsync(
+        int jobOrderId,
+        ResolvedAuditActor actor,
+        string source,
+        CancellationToken ct)
+    {
+        var gate = _joLocks.GetOrAdd(jobOrderId, static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try
+        {
+            await using var conn = _db.CreateWriteConnection();
+            await conn.OpenAsync(ct);
+
+            var jo = await LoadJobOrderAsync(conn, jobOrderId, ct);
+            if (jo is null)
+            {
+                return new ActivatedSubscriberSyncResult(
+                    Found: false, Synced: false, JobOrderId: jobOrderId,
+                    BillingDetailsId: null, AccountNo: null, Username: null, PlanName: null,
+                    BillingCreated: false, RadiusCreated: false,
+                    SkippedReason: $"Job Order {jobOrderId} not found.", Error: null);
+            }
+
+            if (!string.Equals(jo.Status?.Trim(), "Activated", StringComparison.OrdinalIgnoreCase))
+            {
+                return new ActivatedSubscriberSyncResult(
+                    Found: true, Synced: false, JobOrderId: jo.Id,
+                    BillingDetailsId: null, AccountNo: jo.AccountNo, Username: jo.Username, PlanName: null,
+                    BillingCreated: false, RadiusCreated: false,
+                    SkippedReason: "Job Order status is not Activated.", Error: null);
+            }
+
+            var plans = await LoadPlansAsync(conn, ct);
+            var resolvedPlan = ResolvePlan(jo.PlanId, jo.ChoosePlan, plans);
+
+            var joUpdated = false;
+            var resolvedPlanIdStr = resolvedPlan is not null
+                ? resolvedPlan.Id.ToString(CultureInfo.InvariantCulture)
+                : jo.PlanId;
+
+            if (resolvedPlan is not null &&
+                !string.Equals(jo.PlanId?.Trim(), resolvedPlanIdStr, StringComparison.Ordinal))
+            {
+                const string fixPlanSql = "UPDATE dbo.JobOrder SET PlanId = @PlanId WHERE Id = @Id;";
+                await conn.ExecuteAsync(new CommandDefinition(
+                    fixPlanSql,
+                    new { Id = jo.Id, PlanId = resolvedPlanIdStr },
+                    commandTimeout: _db.CommandTimeoutSeconds,
+                    cancellationToken: ct));
+                joUpdated = true;
+            }
+
+            var username = Truncate(jo.Username, 200);
+            var rawAcctNo = jo.AccountNo?.Trim();
+            var existingBilling = await FindExistingBillingAsync(conn, username, rawAcctNo, ct);
+
+            var billingCreated = false;
+            var billingId = existingBilling?.Id;
+            var effectiveAccountNo = existingBilling?.AccountNo ?? rawAcctNo;
+            var planDisplayName = resolvedPlan?.Name ?? FirstNonEmpty(jo.ChoosePlan, jo.PlanId);
+            var derivedGroup = DeriveRadiusGroup(planDisplayName);
+
+            if (existingBilling is null)
+            {
+                var isNumericAccountCol = await IsBillingAccountNoNumericAsync(conn, ct);
+                if (isNumericAccountCol &&
+                    (string.IsNullOrWhiteSpace(effectiveAccountNo) ||
+                     !long.TryParse(effectiveAccountNo, NumberStyles.None, CultureInfo.InvariantCulture, out _)))
+                {
+                    var nextAcct = await conn.ExecuteScalarAsync<long>(new CommandDefinition(
+                        "SELECT ISNULL(MAX(TRY_CAST(ACCOUNTNO AS BIGINT)), 202300000) + 1 FROM dbo.BILLING_DETAILS;",
+                        commandTimeout: 15,
+                        cancellationToken: ct));
+                    effectiveAccountNo = nextAcct.ToString(CultureInfo.InvariantCulture);
+
+                    if (string.IsNullOrWhiteSpace(jo.AccountNo))
+                    {
+                        await conn.ExecuteAsync(new CommandDefinition(
+                            "UPDATE dbo.JobOrder SET AccountNo = @AccountNo WHERE Id = @Id;",
+                            new { Id = jo.Id, AccountNo = effectiveAccountNo },
+                            commandTimeout: _db.CommandTimeoutSeconds,
+                            cancellationToken: ct));
+                        joUpdated = true;
+                    }
+                }
+
+                var manilaNow = GetManilaNow();
+                var today = manilaNow.Date;
+                var monthEnd = new DateTime(today.Year, today.Month, DateTime.DaysInMonth(today.Year, today.Month));
+                var remainingDays = Math.Max(0, (monthEnd - today).Days);
+                var proratedBalance = resolvedPlan is not null
+                    ? decimal.Round((resolvedPlan.Amount / 30m) * remainingDays, 2)
+                    : 0m;
+
+                var fullName = JobOrderContractPdfService.BuildPrintedFullName(
+                    jo.FirstName,
+                    jo.MiddleInitial,
+                    jo.LastName);
+                var email = FirstNonEmpty(jo.ApplicantEmailAddress, jo.EmailAddress);
+                var actorName = FirstNonEmpty(actor.ActorEmail, actor.ActorName, jo.ModifiedBy, "System");
+                var dateInstalled = jo.DateInstalled ?? jo.InstallationDate ?? today;
+                int? billingDay = int.TryParse(jo.BillingDay?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedDay)
+                    ? parsedDay
+                    : null;
+
+                const string insertBillingSql = """
+                    INSERT INTO dbo.BILLING_DETAILS (
+                        ACCOUNTNO, DATEINSTALLED, FULLNAME, CONTACTNUMBER, EMAIL_ADDRESS,
+                        ADDRESS, LOCATION, [PLAN], PROVIDER, ACCOUNTBALANCE, BALANCEUPDATEDATE,
+                        USERNAME, CONNECTIONTYPE, [ROUTER/MODEMSN], IP, LCP, NAP, PORT, VLAN,
+                        LCPNAP, STATUS, [GROUP], MODIFIEDBY, MODIFIEDDATE, BILLINGDAY,
+                        BILLINGSTATUS, DELIVERYSTATUS, ROUTERMODEL, BARANGAY, CITY, REGION,
+                        LCPNAPPORT, USAGETYPE, RENTER, REFERREDBY, SECONDCONTACTNUMBER,
+                        ADDRESSCOORDINATES, REFERRERSACCOUNTNUMBER, Created, CreatedBy,
+                        LastModified, LastModifiedBy
+                    )
+                    OUTPUT INSERTED.ID
+                    VALUES (
+                        @AccountNo, @DateInstalled, @FullName, @ContactNumber, @EmailAddress,
+                        @Address, @Location, @Plan, @Provider, @AccountBalance, @BalanceUpdateDate,
+                        @Username, @ConnectionType, @RouterModemSn, @Ip, @Lcp, @Nap, @Port, @Vlan,
+                        @LcpNap, @Status, @Group, @ModifiedBy, @ModifiedDate, @BillingDay,
+                        @BillingStatus, @DeliveryStatus, @RouterModel, @Barangay, @City, @Region,
+                        @LcpNapPort, @UsageType, @Renter, @ReferredBy, @SecondContactNumber,
+                        @AddressCoordinates, @ReferrersAccountNumber, @Created, @CreatedBy,
+                        @LastModified, @LastModifiedBy
+                    );
+                    """;
+
+                billingId = await conn.ExecuteScalarAsync<int>(new CommandDefinition(
+                    insertBillingSql,
+                    new
+                    {
+                        AccountNo = string.IsNullOrWhiteSpace(effectiveAccountNo) ? null : effectiveAccountNo,
+                        DateInstalled = dateInstalled,
+                        FullName = Truncate(fullName, 500),
+                        ContactNumber = Truncate(jo.ContactNumber, 100),
+                        EmailAddress = Truncate(email, 255),
+                        Address = Truncate(jo.Address, 1000),
+                        Location = Truncate(jo.Location, 500),
+                        Plan = Truncate(planDisplayName, 200),
+                        Provider = Truncate(FirstNonEmpty(jo.Provider, "SWITCH"), 200),
+                        AccountBalance = proratedBalance,
+                        BalanceUpdateDate = manilaNow,
+                        Username = username,
+                        ConnectionType = Truncate(jo.ConnectionType, 100),
+                        RouterModemSn = Truncate(jo.ModemRouterSN, 255),
+                        Ip = Truncate(jo.Ip, 50),
+                        Lcp = Truncate(FirstNonEmpty(jo.LcpId, jo.Lcp), 255),
+                        Nap = Truncate(FirstNonEmpty(jo.NapId, jo.Nap), 255),
+                        Port = Truncate(FirstNonEmpty(jo.PortId, jo.Port), 100),
+                        Vlan = Truncate(FirstNonEmpty(jo.VlanId, jo.Vlan), 100),
+                        LcpNap = Truncate(FirstNonEmpty(jo.LcpnapId, jo.Lcnap), 500),
+                        Status = "Online",
+                        Group = Truncate(derivedGroup, 200),
+                        ModifiedBy = Truncate(actorName, 255),
+                        ModifiedDate = manilaNow,
+                        BillingDay = billingDay,
+                        BillingStatus = Truncate(FirstNonEmpty(jo.BillingStatus, "Active"), 100),
+                        DeliveryStatus = "Pending",
+                        RouterModel = Truncate(jo.RouterModel, 255),
+                        Barangay = Truncate(jo.Barangay, 255),
+                        City = Truncate(jo.City, 255),
+                        Region = Truncate(jo.Region, 255),
+                        LcpNapPort = Truncate(FirstNonEmpty(jo.LcpnapportId, jo.Lcpnapport), 500),
+                        UsageType = Truncate(jo.UsageType, 100),
+                        Renter = Truncate(jo.Renter, 500),
+                        ReferredBy = Truncate(jo.ReferredBy, 500),
+                        SecondContactNumber = Truncate(jo.SecondContactNumber, 100),
+                        AddressCoordinates = Truncate(jo.AddressCoordinates, 255),
+                        ReferrersAccountNumber = Truncate(jo.ReferrersAccountNumber, 100),
+                        Created = manilaNow,
+                        CreatedBy = Truncate(actorName, 255),
+                        LastModified = manilaNow,
+                        LastModifiedBy = Truncate(actorName, 255)
+                    },
+                    commandTimeout: _db.CommandTimeoutSeconds,
+                    cancellationToken: ct));
+
+                billingCreated = true;
+            }
+
+            var radiusCreated = false;
+            if (!string.IsNullOrWhiteSpace(username))
+            {
+                var existingRadiusId = await conn.QueryFirstOrDefaultAsync<string?>(new CommandDefinition(
+                    "SELECT TOP 1 id FROM dbo.RadiusUser WHERE name = @Username;",
+                    new { Username = username },
+                    commandTimeout: 15,
+                    cancellationToken: ct));
+
+                if (existingRadiusId is null)
+                {
+                    var radiusId = await AllocateRadiusIdAsync(conn, jo.Id, effectiveAccountNo, ct);
+                    var manilaNow = GetManilaNow();
+                    var actorName = Truncate(FirstNonEmpty(actor.ActorEmail, actor.ActorName, jo.ModifiedBy, "System"), 200) ?? "System";
+
+                    const string insertRadiusSql = """
+                        INSERT INTO dbo.RadiusUser (
+                            id, attributes, disabled, [group], name, otp_secret, password,
+                            shared_users, DateCreated, DateModified, ModifiedBy
+                        )
+                        VALUES (
+                            @Id, N'', 0, @Group, @Name, N'', N'',
+                            1, @Now, @Now, @ModifiedBy
+                        );
+                        """;
+
+                    await conn.ExecuteAsync(new CommandDefinition(
+                        insertRadiusSql,
+                        new
+                        {
+                            Id = radiusId,
+                            Group = Truncate(derivedGroup, 200) ?? string.Empty,
+                            Name = Truncate(username, 100) ?? string.Empty,
+                            Now = manilaNow,
+                            ModifiedBy = actorName
+                        },
+                        commandTimeout: _db.CommandTimeoutSeconds,
+                        cancellationToken: ct));
+
+                    radiusCreated = true;
+                }
+            }
+
+            if (billingCreated || radiusCreated || joUpdated)
+            {
+                await InvalidateCachesAsync(evictJobOrders: joUpdated, evictSubscribers: billingCreated || radiusCreated, ct);
+
+                await _auditWriter.WriteDirectAsync(
+                    new AuditLogInsert(
+                        EntityName: "JobOrder",
+                        RecordId: jo.Id.ToString(CultureInfo.InvariantCulture),
+                        RecordKey: jo.ApplicationId,
+                        SecondaryKey: effectiveAccountNo,
+                        Action: "SUBSCRIBER_SYNCED",
+                        ChangedFields: "BillingDetails,RadiusUser",
+                        ChangesJson: JsonSerializer.Serialize(new
+                        {
+                            BillingCreated = billingCreated,
+                            RadiusCreated = radiusCreated
+                        }),
+                        ActorId: actor.ActorId,
+                        ActorEmail: actor.ActorEmail,
+                        ActorName: actor.ActorName,
+                        Source: source,
+                        IpAddress: null,
+                        UserAgent: null,
+                        OccurredAtUtc: DateTime.UtcNow,
+                        CaptureMethod: "API_V2"),
+                    ct);
+            }
+
+            return new ActivatedSubscriberSyncResult(
+                Found: true,
+                Synced: true,
+                JobOrderId: jo.Id,
+                BillingDetailsId: billingId,
+                AccountNo: effectiveAccountNo,
+                Username: username,
+                PlanName: planDisplayName,
+                BillingCreated: billingCreated,
+                RadiusCreated: radiusCreated,
+                SkippedReason: null,
+                Error: null);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Failed syncing subscriber for activated JobOrder {JobOrderId}.", jobOrderId);
+            return new ActivatedSubscriberSyncResult(
+                Found: true,
+                Synced: false,
+                JobOrderId: jobOrderId,
+                BillingDetailsId: null,
+                AccountNo: null,
+                Username: null,
+                PlanName: null,
+                BillingCreated: false,
+                RadiusCreated: false,
+                SkippedReason: null,
+                Error: $"{ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task<ContractBuildContext> BuildContractContextAsync(SqlConnection conn, JobOrderContractRow jo, CancellationToken ct)
+    {
+        string? appMiddleName = null;
+        string? appEmail = null;
+
+        if (!string.IsNullOrWhiteSpace(jo.ApplicationId))
+        {
+            const string appSql = """
+                SELECT TOP 1
+                    MiddleName AS MiddleName,
+                    EmailAddress AS EmailAddress
+                FROM dbo.Application
+                WHERE applicationid = @AppId
+                   OR (TRY_CAST(@AppId AS INT) IS NOT NULL AND Id = TRY_CAST(@AppId AS INT));
+                """;
+
+            var appRow = await conn.QueryFirstOrDefaultAsync<ApplicationMinimalRow>(new CommandDefinition(
+                appSql,
+                new { AppId = jo.ApplicationId.Trim() },
+                commandTimeout: 10,
+                cancellationToken: ct));
+
+            appMiddleName = appRow?.MiddleName;
+            appEmail = appRow?.EmailAddress;
+        }
+
+        var plans = await LoadPlansAsync(conn, ct);
+        var plan = ResolvePlan(jo.PlanId, jo.ChoosePlan, plans);
+        var middleName = FirstNonEmpty(appMiddleName, jo.MiddleInitial);
+        var email = FirstNonEmpty(jo.ApplicantEmailAddress, jo.EmailAddress, appEmail);
+        var signatureBytes = _pdfService.TryLoadSignatureBytes(jo.ClientSignature, jo.Id);
+        var planDisplay = plan?.Name ?? FirstNonEmpty(jo.ChoosePlan, jo.PlanId);
+
+        var data = new JobOrderContractData(
+            JobOrderId: jo.Id,
+            AccountNo: jo.AccountNo,
+            ApplicationId: jo.ApplicationId,
+            FirstName: jo.FirstName,
+            MiddleName: middleName,
+            LastName: jo.LastName,
+            ContactNumber: jo.ContactNumber,
+            SecondContactNumber: jo.SecondContactNumber,
+            EmailAddress: email,
+            Address: jo.Address,
+            Barangay: jo.Barangay,
+            City: jo.City,
+            Province: jo.Region,
+            PlanName: plan?.Name,
+            PlanAmount: plan?.Amount,
+            ChoosePlan: FirstNonEmpty(jo.ChoosePlan, jo.PlanId),
+            DateInstalled: jo.DateInstalled,
+            InstallationDate: jo.InstallationDate,
+            EndTimeStamp: jo.EndTimeStamp,
+            ClientSignatureBytes: signatureBytes);
+
+        return new ContractBuildContext(data, planDisplay);
+    }
+
+    private static Task<JobOrderContractRow?> LoadJobOrderAsync(SqlConnection conn, int jobOrderId, CancellationToken ct)
+    {
+        const string sql = """
+            SELECT TOP 1
+                Id, ApplicationId, AccountNo, FirstName, MiddleInitial, LastName,
+                ContactNumber, SecondContactNumber, EmailAddress, ApplicantEmailAddress,
+                Address, Location, Barangay, City, Region, PlanId, Choose_Plan AS ChoosePlan,
+                Status, ContractLink, ClientSignature, DateInstalled,
+                installationdate AS InstallationDate, EndTimeStamp,
+                Username, Provider, ConnectionType, ModemRouterSN, Ip,
+                LcpId, NapId, PortId, VlanId, LcpnapId, LcpnapportId,
+                Lcp, Nap, Port, Vlan, Lcnap, LCPNAPPORT AS Lcpnapport,
+                RouterModel, BillingDay, BillingStatus, UsageType, Renter,
+                ReferredBy, ReferrersAccountNumber, AddressCoordinates, ModifiedBy
+            FROM dbo.JobOrder
+            WHERE Id = @Id;
+            """;
+
+        return conn.QueryFirstOrDefaultAsync<JobOrderContractRow>(new CommandDefinition(
+            sql,
+            new { Id = jobOrderId },
+            commandTimeout: 15,
+            cancellationToken: ct));
+    }
+
+    private static async Task<IReadOnlyList<PlanRow>> LoadPlansAsync(SqlConnection conn, CancellationToken ct)
+    {
+        const string sql = "SELECT Id, Name, Amount FROM dbo.Plans;";
+        var rows = await conn.QueryAsync<PlanRow>(new CommandDefinition(sql, commandTimeout: 10, cancellationToken: ct));
+        return rows.AsList();
+    }
+
+    private static async Task<ExistingBillingRow?> FindExistingBillingAsync(
+        SqlConnection conn,
+        string? username,
+        string? accountNo,
+        CancellationToken ct)
+    {
+        var hasUser = !string.IsNullOrWhiteSpace(username);
+        var hasAcct = !string.IsNullOrWhiteSpace(accountNo);
+        if (!hasUser && !hasAcct)
+        {
+            return null;
+        }
+
+        const string sql = """
+            SELECT TOP 1
+                ID AS Id,
+                CAST(ACCOUNTNO AS NVARCHAR(100)) AS AccountNo
+            FROM dbo.BILLING_DETAILS
+            WHERE (@HasUser = 1 AND USERNAME = @Username)
+               OR (@HasAcct = 1 AND CAST(ACCOUNTNO AS NVARCHAR(100)) = @AccountNo)
+            ORDER BY ID DESC;
+            """;
+
+        return await conn.QueryFirstOrDefaultAsync<ExistingBillingRow>(new CommandDefinition(
+            sql,
+            new
+            {
+                HasUser = hasUser ? 1 : 0,
+                Username = username?.Trim() ?? string.Empty,
+                HasAcct = hasAcct ? 1 : 0,
+                AccountNo = accountNo?.Trim() ?? string.Empty
+            },
+            commandTimeout: 15,
+            cancellationToken: ct));
+    }
+
+    private static async Task<bool> IsBillingAccountNoNumericAsync(SqlConnection conn, CancellationToken ct)
+    {
+        const string sql = """
+            SELECT TOP 1 DATA_TYPE
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = 'dbo'
+              AND TABLE_NAME = 'BILLING_DETAILS'
+              AND COLUMN_NAME = 'ACCOUNTNO';
+            """;
+
+        var dataType = await conn.QueryFirstOrDefaultAsync<string?>(new CommandDefinition(
+            sql,
+            commandTimeout: 10,
+            cancellationToken: ct));
+
+        return dataType?.ToLowerInvariant() is "bigint" or "int" or "smallint" or "tinyint" or "numeric" or "decimal";
+    }
+
+    private static async Task<string> AllocateRadiusIdAsync(
+        SqlConnection conn,
+        int jobOrderId,
+        string? effectiveAccountNo,
+        CancellationToken ct)
+    {
+        var candidates = new List<string>();
+        if (!string.IsNullOrWhiteSpace(effectiveAccountNo))
+        {
+            candidates.Add(Truncate(effectiveAccountNo, 100)!);
+        }
+
+        candidates.Add($"jo-{jobOrderId}");
+        candidates.Add($"jo-{jobOrderId}-{Guid.NewGuid():N}"[..Math.Min(40, 12 + 32)]);
+
+        foreach (var candidate in candidates)
+        {
+            var exists = await conn.ExecuteScalarAsync<int>(new CommandDefinition(
+                "SELECT COUNT(1) FROM dbo.RadiusUser WHERE id = @Id;",
+                new { Id = candidate },
+                commandTimeout: 10,
+                cancellationToken: ct));
+
+            if (exists == 0)
+            {
+                return candidate;
+            }
+        }
+
+        return Guid.NewGuid().ToString("N");
+    }
+
+    private async Task InvalidateCachesAsync(bool evictJobOrders, bool evictSubscribers, CancellationToken ct)
+    {
+        if (evictJobOrders)
+        {
+            _snapshotCache.Invalidate("JobOrders");
+            await _outputCacheStore.EvictByTagAsync(JobOrdersEndpoints.JobOrdersCacheTag, ct);
+        }
+
+        if (evictSubscribers)
+        {
+            _snapshotCache.Invalidate("BillingDetails");
+            _snapshotCache.Invalidate("RadiusUser");
+            await _outputCacheStore.EvictByTagAsync(BillingDetailsEndpoints.BillingDetailsCacheTag, ct);
+            await _outputCacheStore.EvictByTagAsync(RadiusUserEndpoints.RadiusUserCacheTag, ct);
+        }
+    }
+
+    public static bool IsContractEligibleStatus(string? status)
+    {
+        if (string.IsNullOrWhiteSpace(status))
+        {
+            return false;
+        }
+
+        var trimmed = status.Trim();
+        return string.Equals(trimmed, "Completed", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(trimmed, "Activated", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static PlanRow? ResolvePlan(string? rawPlanId, string? choosePlan, IReadOnlyList<PlanRow> plans)
+    {
+        if (plans.Count == 0)
+        {
+            return null;
+        }
+
+        var candidates = new[] { rawPlanId, choosePlan }
+            .Where(v => !string.IsNullOrWhiteSpace(v))
+            .Select(v => v!.Trim());
+
+        foreach (var raw in candidates)
+        {
+            if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var numericId))
+            {
+                var byId = plans.FirstOrDefault(p => p.Id == numericId);
+                if (byId is not null)
+                {
+                    return byId;
+                }
+            }
+
+            var byExact = plans.FirstOrDefault(p => string.Equals(p.Name?.Trim(), raw, StringComparison.OrdinalIgnoreCase));
+            if (byExact is not null)
+            {
+                return byExact;
+            }
+
+            var targetCompact = CompactPlanKey(raw);
+            if (!string.IsNullOrEmpty(targetCompact))
+            {
+                foreach (var p in plans)
+                {
+                    var nameCompact = CompactPlanKey(p.Name);
+                    var amountInt = decimal.Round(p.Amount, 0).ToString(CultureInfo.InvariantCulture);
+                    if (nameCompact == targetCompact || $"{nameCompact}{amountInt}" == targetCompact)
+                    {
+                        return p;
+                    }
+                }
+            }
+
+            var digitMatches = Regex.Matches(raw, @"\d+");
+            if (digitMatches.Count == 1 && decimal.TryParse(digitMatches[0].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedPrice))
+            {
+                var alphaPrefix = Regex.Replace(targetCompact, @"\d+", string.Empty);
+                if (alphaPrefix.Length >= 3)
+                {
+                    var priceMatch = plans.FirstOrDefault(p =>
+                    {
+                        if (decimal.Round(p.Amount, 0) != parsedPrice) return false;
+                        var planAlpha = Regex.Replace(CompactPlanKey(p.Name), @"\d+", string.Empty);
+                        return !string.IsNullOrEmpty(planAlpha) &&
+                               (planAlpha.Contains(alphaPrefix, StringComparison.Ordinal) ||
+                                alphaPrefix.Contains(planAlpha, StringComparison.Ordinal));
+                    });
+
+                    if (priceMatch is not null)
+                    {
+                        return priceMatch;
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    public static string DeriveRadiusGroup(string? planName)
+    {
+        if (string.IsNullOrWhiteSpace(planName))
+        {
+            return string.Empty;
+        }
+
+        var trimmed = planName.Trim();
+        var dashIdx = trimmed.IndexOf('-');
+        if (dashIdx > 0)
+        {
+            return trimmed[..dashIdx].Trim();
+        }
+
+        var planIdx = trimmed.IndexOf("Plan", StringComparison.OrdinalIgnoreCase);
+        if (planIdx > 0)
+        {
+            return trimmed[..planIdx].Trim();
+        }
+
+        return trimmed;
+    }
+
+    private static string CompactPlanKey(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return string.Empty;
+        }
+
+        var lower = value.ToLowerInvariant().Replace("₱", string.Empty).Replace("php", string.Empty);
+        lower = Regex.Replace(lower, @"\bplan\b", string.Empty);
+        lower = Regex.Replace(lower, @"\bp(?=\d)", string.Empty);
+        return Regex.Replace(lower, @"[^a-z0-9]", string.Empty);
+    }
+
+    private static string? FirstNonEmpty(params string?[] values)
+    {
+        foreach (var v in values)
+        {
+            if (!string.IsNullOrWhiteSpace(v))
+            {
+                return v.Trim();
+            }
+        }
+
+        return null;
+    }
+
+    private static string? Truncate(string? value, int maxLength)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        var trimmed = value.Trim();
+        return trimmed.Length <= maxLength ? trimmed : trimmed[..maxLength];
+    }
+
+    private static DateTime GetManilaNow()
+    {
+        try
+        {
+            var tz = TimeZoneInfo.FindSystemTimeZoneById("Singapore Standard Time");
+            return TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, tz);
+        }
+        catch (TimeZoneNotFoundException)
+        {
+            return DateTime.UtcNow.AddHours(8);
+        }
+    }
+
+    public sealed class PlanRow
+    {
+        public int Id { get; set; }
+        public string? Name { get; set; }
+        public decimal Amount { get; set; }
+    }
+
+    private sealed class ApplicationMinimalRow
+    {
+        public string? MiddleName { get; set; }
+        public string? EmailAddress { get; set; }
+    }
+
+    private sealed class ExistingBillingRow
+    {
+        public int Id { get; set; }
+        public string? AccountNo { get; set; }
+    }
+
+    private sealed record ContractBuildContext(JobOrderContractData ContractData, string? PlanDisplay);
+
+    private sealed class JobOrderContractRow
+    {
+        public int Id { get; set; }
+        public string? ApplicationId { get; set; }
+        public string? AccountNo { get; set; }
+        public string? FirstName { get; set; }
+        public string? MiddleInitial { get; set; }
+        public string? LastName { get; set; }
+        public string? ContactNumber { get; set; }
+        public string? SecondContactNumber { get; set; }
+        public string? EmailAddress { get; set; }
+        public string? ApplicantEmailAddress { get; set; }
+        public string? Address { get; set; }
+        public string? Location { get; set; }
+        public string? Barangay { get; set; }
+        public string? City { get; set; }
+        public string? Region { get; set; }
+        public string? PlanId { get; set; }
+        public string? ChoosePlan { get; set; }
+        public string? Status { get; set; }
+        public string? ContractLink { get; set; }
+        public string? ClientSignature { get; set; }
+        public DateTime? DateInstalled { get; set; }
+        public DateTime? InstallationDate { get; set; }
+        public DateTime? EndTimeStamp { get; set; }
+        public string? Username { get; set; }
+        public string? Provider { get; set; }
+        public string? ConnectionType { get; set; }
+        public string? ModemRouterSN { get; set; }
+        public string? Ip { get; set; }
+        public string? LcpId { get; set; }
+        public string? NapId { get; set; }
+        public string? PortId { get; set; }
+        public string? VlanId { get; set; }
+        public string? LcpnapId { get; set; }
+        public string? LcpnapportId { get; set; }
+        public string? Lcp { get; set; }
+        public string? Nap { get; set; }
+        public string? Port { get; set; }
+        public string? Vlan { get; set; }
+        public string? Lcnap { get; set; }
+        public string? Lcpnapport { get; set; }
+        public string? RouterModel { get; set; }
+        public string? BillingDay { get; set; }
+        public string? BillingStatus { get; set; }
+        public string? UsageType { get; set; }
+        public string? Renter { get; set; }
+        public string? ReferredBy { get; set; }
+        public string? ReferrersAccountNumber { get; set; }
+        public string? AddressCoordinates { get; set; }
+        public string? ModifiedBy { get; set; }
+    }
+}

@@ -8,7 +8,8 @@ namespace SwitchReadApi.Endpoints;
 
 public static class RadiusUserEndpoints
 {
-    private const string JoinFromSql = "dbo.RadiusUser r INNER JOIN dbo.BILLING_DETAILS b ON r.name = b.USERNAME";
+    public const string RadiusUserCacheTag = "radiususer";
+    private const string JoinFromSql = "dbo.BILLING_DETAILS b LEFT JOIN dbo.RadiusUser r ON r.name = b.USERNAME";
 
     private const string RadiusSelectColumns = """
         r.id AS Id,
@@ -97,9 +98,9 @@ public static class RadiusUserEndpoints
         {
             ["id"] = "b.ID",
             ["radiusId"] = "r.id",
-            ["name"] = "r.name",
+            ["name"] = "COALESCE(NULLIF(r.name, N''), b.USERNAME)",
             ["username"] = "b.USERNAME",
-            ["group"] = "r.[group]",
+            ["group"] = "COALESCE(NULLIF(r.[group], N''), b.[GROUP])",
             ["disabled"] = "r.disabled",
             ["dateCreated"] = "r.DateCreated",
             ["dateModified"] = "r.DateModified",
@@ -146,7 +147,7 @@ public static class RadiusUserEndpoints
                 status, billingStatus, barangay, city, plan, lcpNap, includeSecrets,
                 forcePaged: defaultPaged, ct));
 
-        baseGet.CacheOutput(defaultPaged ? "PagedList" : "V1QueryOnly");
+        baseGet.CacheOutput(defaultPaged ? "RadiusUserList" : "V1QueryOnly");
 
         group.MapGet("/paged", (
             HttpContext ctx,
@@ -169,7 +170,7 @@ public static class RadiusUserEndpoints
                 ctx, db, snapshotCache, name, username, accountNo, group, disabled,
                 status, billingStatus, barangay, city, plan, lcpNap, includeSecrets,
                 forcePaged: true, ct))
-            .CacheOutput("PagedList");
+            .CacheOutput(defaultPaged ? "RadiusUserList" : "PagedList");
 
         if (defaultPaged)
         {
@@ -185,9 +186,9 @@ public static class RadiusUserEndpoints
                         SUM(CASE WHEN r.disabled = 1 THEN 1 ELSE 0 END) AS DisabledCount
                     FROM {JoinFromSql};
 
-                    SELECT ISNULL(NULLIF(LTRIM(RTRIM(r.[group])), ''), 'Unassigned') AS [Key], COUNT(*) AS [Count]
+                    SELECT ISNULL(NULLIF(LTRIM(RTRIM(COALESCE(NULLIF(LTRIM(RTRIM(r.[group])), ''), b.[GROUP]))), ''), 'Unassigned') AS [Key], COUNT(*) AS [Count]
                     FROM {JoinFromSql}
-                    GROUP BY ISNULL(NULLIF(LTRIM(RTRIM(r.[group])), ''), 'Unassigned')
+                    GROUP BY ISNULL(NULLIF(LTRIM(RTRIM(COALESCE(NULLIF(LTRIM(RTRIM(r.[group])), ''), b.[GROUP]))), ''), 'Unassigned')
                     ORDER BY [Count] DESC;
 
                     SELECT ISNULL(NULLIF(LTRIM(RTRIM(b.STATUS)), ''), 'Unassigned') AS [Key], COUNT(*) AS [Count]
@@ -223,7 +224,7 @@ public static class RadiusUserEndpoints
                     byStatus,
                     byBillingStatus,
                     byPlan));
-            }).CacheOutput("PagedList");
+            }).CacheOutput("RadiusUserList");
         }
 
         group.MapGet("/{key}", async (
@@ -239,18 +240,22 @@ public static class RadiusUserEndpoints
                 SELECT TOP 1
                     {FullSelectColumns}
                 FROM {JoinFromSql}
-                WHERE r.name = @Key OR r.id = @Key OR b.ACCOUNTNO = @Key;
+                WHERE b.USERNAME = @Key
+                   OR r.name = @Key
+                   OR r.id = @Key
+                   OR CAST(b.ACCOUNTNO AS NVARCHAR(100)) = @Key
+                   OR (TRY_CAST(@Key AS INT) IS NOT NULL AND b.ID = TRY_CAST(@Key AS INT));
                 """;
 
             var stripSecrets = includeSecrets == false;
-            var items = await conn.QueryAsync<RadiusUserRecordDto, RadiusBillingDetailDto, RadiusUserItemDto>(
+            var items = await conn.QueryAsync<RadiusUserRecordDto?, RadiusBillingDetailDto, RadiusUserItemDto>(
                 new CommandDefinition(sql, new { Key = key }, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct),
                 (ru, bd) => MapItem(ru, bd, stripSecrets),
                 splitOn: "Id");
 
             var item = items.FirstOrDefault();
             return item is null ? Results.NotFound() : Results.Ok(item);
-        }).CacheOutput("SingleItem");
+        }).CacheOutput(defaultPaged ? "RadiusUserItem" : "SingleItem");
     }
 
     private static async Task<IResult> QueryRadiusUsersAsync(
@@ -274,18 +279,29 @@ public static class RadiusUserEndpoints
     {
         var paging = PaginationParams.FromQuery(ctx.Request.Query);
         var filter = new SqlFilterBuilder();
-        filter.AddEquals("r.name", "Name", name);
+        filter.AddEquals("COALESCE(NULLIF(r.name, N''), b.USERNAME)", "Name", name);
         filter.AddEquals("b.USERNAME", "Username", username);
         filter.AddEquals("b.ACCOUNTNO", "AccountNo", accountNo);
-        filter.AddEquals("r.[group]", "Group", group);
-        filter.AddEqualsBool("r.disabled", "Disabled", disabled);
+        if (!string.IsNullOrWhiteSpace(group))
+        {
+            filter.AddRawCondition("COALESCE(NULLIF(LTRIM(RTRIM(r.[group])), N''), b.[GROUP]) = @Group");
+            filter.Parameters.Add("Group", group.Trim());
+        }
+        if (disabled == false)
+        {
+            filter.AddRawCondition("(r.disabled = 0 OR r.disabled IS NULL)");
+        }
+        else if (disabled == true)
+        {
+            filter.AddEqualsBool("r.disabled", "Disabled", true);
+        }
         filter.AddEquals("b.STATUS", "Status", status);
         filter.AddEquals("b.BILLINGSTATUS", "BillingStatus", billingStatus);
         filter.AddEquals("b.BARANGAY", "Barangay", barangay);
         filter.AddEquals("b.CITY", "City", city);
         filter.AddEquals("b.[PLAN]", "Plan", plan);
         filter.AddEquals("b.LCPNAP", "LcpNap", lcpNap);
-        filter.AddSearch(paging.Search, "r.name", "b.ACCOUNTNO", "b.FULLNAME", "b.CONTACTNUMBER", "b.[ROUTER/MODEMSN]", "b.IP", "r.[group]");
+        filter.AddSearch(paging.Search, "b.USERNAME", "r.name", "b.ACCOUNTNO", "b.FULLNAME", "b.CONTACTNUMBER", "b.[ROUTER/MODEMSN]", "b.IP", "r.[group]", "b.[GROUP]");
 
         var whereSql = filter.BuildWhere();
         var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY b.ID DESC", tieBreakerColumnSql: "b.ID");
@@ -305,7 +321,7 @@ public static class RadiusUserEndpoints
                 WatermarkSql,
                 async (conn, token) =>
                 {
-                    var rows = await conn.QueryAsync<RadiusUserRecordDto, RadiusBillingDetailDto, RadiusUserItemDto>(
+                    var rows = await conn.QueryAsync<RadiusUserRecordDto?, RadiusBillingDetailDto, RadiusUserItemDto>(
                         new CommandDefinition(fullSql, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: token),
                         static (ru, bd) => MapItem(ru, bd, stripSecrets: false),
                         splitOn: "Id");
@@ -334,8 +350,8 @@ public static class RadiusUserEndpoints
                 )
                 SELECT {FullSelectColumns}
                 FROM PageKeys pk
-                INNER JOIN dbo.RadiusUser r ON r.id = pk.RadiusId
                 INNER JOIN dbo.BILLING_DETAILS b ON b.ID = pk.BillingId
+                LEFT JOIN dbo.RadiusUser r ON r.id = pk.RadiusId
                 {orderBy};
                 """;
 
@@ -343,7 +359,7 @@ public static class RadiusUserEndpoints
                 new CommandDefinition(sql, filter.Parameters, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));
 
             var totalCount = await multi.ReadSingleAsync<int>();
-            var items = multi.Read<RadiusUserRecordDto, RadiusBillingDetailDto, RadiusUserItemDto>(
+            var items = multi.Read<RadiusUserRecordDto?, RadiusBillingDetailDto, RadiusUserItemDto>(
                 (ru, bd) => MapItem(ru, bd, stripSecrets),
                 splitOn: "Id").AsList();
 
@@ -353,7 +369,7 @@ public static class RadiusUserEndpoints
         else
         {
             var sql = $"SELECT {FullSelectColumns} FROM {JoinFromSql} {whereSql} {orderBy};";
-            var items = (await conn.QueryAsync<RadiusUserRecordDto, RadiusBillingDetailDto, RadiusUserItemDto>(
+            var items = (await conn.QueryAsync<RadiusUserRecordDto?, RadiusBillingDetailDto, RadiusUserItemDto>(
                 new CommandDefinition(sql, filter.Parameters, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct),
                 (ru, bd) => MapItem(ru, bd, stripSecrets),
                 splitOn: "Id")).AsList();
@@ -363,17 +379,26 @@ public static class RadiusUserEndpoints
         }
     }
 
-    private static RadiusUserItemDto MapItem(RadiusUserRecordDto ru, RadiusBillingDetailDto bd, bool stripSecrets)
+    private static RadiusUserItemDto MapItem(RadiusUserRecordDto? ru, RadiusBillingDetailDto bd, bool stripSecrets)
     {
+        var radius = ru ?? new RadiusUserRecordDto
+        {
+            Id = null,
+            Name = bd.Username,
+            Group = bd.Group,
+            Disabled = false,
+            SharedUsers = 1
+        };
+
         if (stripSecrets)
         {
-            ru.Password = null;
-            ru.OtpSecret = null;
+            radius.Password = null;
+            radius.OtpSecret = null;
         }
 
         return new RadiusUserItemDto
         {
-            RadiusUser = ru,
+            RadiusUser = radius,
             BillingDetails = bd
         };
     }

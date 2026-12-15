@@ -6,7 +6,7 @@ using SwitchReadApi.Models;
 
 namespace SwitchReadApi.Endpoints;
 
-public static class JobOrdersEndpoints
+public static partial class JobOrdersEndpoints
 {
     public const string JobOrdersCacheTag = "joborders";
     private const string TableName = "dbo.JobOrder";
@@ -136,11 +136,11 @@ public static class JobOrdersEndpoints
 
     public static void MapJobOrdersEndpoints(this IEndpointRouteBuilder app)
     {
-        MapGroup(app.MapGroup("/api/JobOrders").WithTags("JobOrders"), defaultPaged: false);
-        MapGroup(app.MapGroup("/api/v2/JobOrders").WithTags("JobOrders v2"), defaultPaged: true);
+        MapGroup(app.MapGroup("/api/JobOrders").WithTags("JobOrders"), defaultPaged: false, includeWorkflowRoutes: false);
+        MapGroup(app.MapGroup("/api/v2/JobOrders").WithTags("JobOrders v2"), defaultPaged: true, includeWorkflowRoutes: true);
     }
 
-    private static void MapGroup(RouteGroupBuilder group, bool defaultPaged)
+    private static void MapGroup(RouteGroupBuilder group, bool defaultPaged, bool includeWorkflowRoutes)
     {
         var listPolicy = defaultPaged ? "JobOrdersList" : "UnpagedList";
         var pagedPolicy = defaultPaged ? "JobOrdersList" : "PagedList";
@@ -301,6 +301,11 @@ public static class JobOrdersEndpoints
 
             return item is null ? Results.NotFound() : Results.Ok(item);
         }).CacheOutput(itemPolicy);
+
+        if (includeWorkflowRoutes)
+        {
+            MapWorkflowRoutes(group);
+        }
     }
 
     private static Task<IResult> QueryJobOrdersAsync(
