@@ -204,10 +204,18 @@ public static class InvoicesEndpoints
         filter.AddEquals("InvoiceNo", "InvoiceNo", invoiceNo);
         filter.AddEquals("InvoiceStatus", "InvoiceStatus", invoiceStatus);
         AddLocationFilters(filter, city, barangay);
-        filter.AddDateRange("InvoiceDate", fromDate, toDate);
-        filter.AddSearch(paging.Search, "AccountNo", "InvoiceNo", "FullName", "TransactionID", "ORNo");
+        var hasSearchId = filter.AddDateRangeAndSearchWithId(
+            "InvoiceDate",
+            fromDate,
+            toDate,
+            paging.Search,
+            "Id",
+            ["AccountNo", "InvoiceNo", "FullName", "TransactionID", "ORNo"]);
 
-        var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY Id DESC");
+        var orderBy = OrderByHelper.PrioritizeExactId(
+            OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY Id DESC"),
+            "Id",
+            hasSearchId);
         return ReadQueryExecutor.ExecuteListAsync<InvoiceDto>(
             ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged,
             snapshotCache: snapshotCache, cacheKey: "Invoices", watermarkSql: WatermarkSql, ct: ct);

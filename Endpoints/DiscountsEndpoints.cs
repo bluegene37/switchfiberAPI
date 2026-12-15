@@ -127,10 +127,18 @@ public static class DiscountsEndpoints
         filter.AddEquals("DiscountStatus", "DiscountStatus", discountStatus);
         filter.AddEquals("Barangay", "Barangay", barangay);
         filter.AddEquals("City", "City", city);
-        filter.AddDateRange("createddate", fromDate, toDate);
-        filter.AddSearch(paging.Search, "AccountNo", "FullName", "DiscountID", "InvoiceUsed");
+        var hasSearchId = filter.AddDateRangeAndSearchWithId(
+            "createddate",
+            fromDate,
+            toDate,
+            paging.Search,
+            "id",
+            ["AccountNo", "FullName", "DiscountID", "InvoiceUsed"]);
 
-        var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY id DESC");
+        var orderBy = OrderByHelper.PrioritizeExactId(
+            OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY id DESC"),
+            "id",
+            hasSearchId);
         return ReadQueryExecutor.ExecuteListAsync<DiscountDto>(
             ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged,
             snapshotCache: snapshotCache, cacheKey: "Discounts", watermarkSql: WatermarkSql, ct: ct);

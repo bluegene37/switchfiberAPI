@@ -213,11 +213,19 @@ public static partial class ServiceOrdersEndpoints
         filter.AddEquals("AssignedEmail", "AssignedEmail", assignedEmail);
         filter.AddEquals("Barangay", "Barangay", barangay);
         filter.AddEquals("City", "City", city);
-        filter.AddDateRange("createdDate", fromDate, toDate);
         AssignmentsEndpoints.AddWorkAssignmentFilter(filter, "SERVICE_ORDER", TableName, "id", assignedTeamId, assignedUserId);
-        filter.AddSearch(paging.Search, "accountNumber", "FullName", "Username", "Concern", "ContactNumber");
+        var hasSearchId = filter.AddDateRangeAndSearchWithId(
+            "createdDate",
+            fromDate,
+            toDate,
+            paging.Search,
+            "id",
+            ["accountNumber", "FullName", "Username", "Concern", "ContactNumber"]);
 
-        var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY id DESC", tieBreakerColumnSql: "id");
+        var orderBy = OrderByHelper.PrioritizeExactId(
+            OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY id DESC", tieBreakerColumnSql: "id"),
+            "id",
+            hasSearchId);
         return ReadQueryExecutor.ExecuteListAsync<ServiceOrderDto>(
             ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged,
             snapshotCache: snapshotCache, cacheKey: "ServiceOrders", watermarkSql: WatermarkSql, keyColumnSql: "id", ct: ct);

@@ -247,10 +247,19 @@ public static class PaymentsEndpoints
         filter.AddEquals("PaymentMethod", "PaymentMethod", paymentMethod);
         filter.AddEquals("Barangay", "Barangay", barangay);
         filter.AddEquals("City", "City", city);
-        filter.AddDateRange("PaymentDate", fromDate, toDate, dateOnlyColumn: true);
-        filter.AddSearch(paging.Search, "TransactionID", "AccountNo", "FullName", "ReferenceNo", "ORNo");
+        var hasSearchId = filter.AddDateRangeAndSearchWithId(
+            "PaymentDate",
+            fromDate,
+            toDate,
+            paging.Search,
+            "id",
+            ["TransactionID", "AccountNo", "FullName", "ReferenceNo", "ORNo"],
+            dateOnlyColumn: true);
 
-        var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY id DESC");
+        var orderBy = OrderByHelper.PrioritizeExactId(
+            OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY id DESC"),
+            "id",
+            hasSearchId);
         return ReadQueryExecutor.ExecuteListAsync<PaymentDto>(
             ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged,
             snapshotCache: snapshotCache, cacheKey: "Payments", watermarkSql: WatermarkSql, ct: ct);

@@ -337,11 +337,19 @@ public static partial class JobOrdersEndpoints
         filter.AddEqualsInt("createdBy", "CreatedBy", createdBy);
         filter.AddEquals("Barangay", "Barangay", barangay);
         filter.AddEquals("City", "City", city);
-        filter.AddDateRange("createdDate", fromDate, toDate);
         AssignmentsEndpoints.AddWorkAssignmentFilter(filter, "JOB_ORDER", TableName, "Id", assignedTeamId, assignedUserId);
-        filter.AddSearch(paging.Search, "AccountNo", "ApplicationId", "FirstName", "LastName", "ContactNumber", "Username");
+        var hasSearchId = filter.AddDateRangeAndSearchWithId(
+            "createdDate",
+            fromDate,
+            toDate,
+            paging.Search,
+            "Id",
+            ["AccountNo", "ApplicationId", "FirstName", "LastName", "ContactNumber", "Username"]);
 
-        var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY Id DESC");
+        var orderBy = OrderByHelper.PrioritizeExactId(
+            OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY Id DESC"),
+            "Id",
+            hasSearchId);
         return ReadQueryExecutor.ExecuteListAsync<JobOrderDto>(
             ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged,
             snapshotCache: snapshotCache, cacheKey: "JobOrders", watermarkSql: WatermarkSql, ct: ct);

@@ -301,10 +301,19 @@ public static class RadiusUserEndpoints
         filter.AddEquals("b.CITY", "City", city);
         filter.AddEquals("b.[PLAN]", "Plan", plan);
         filter.AddEquals("b.LCPNAP", "LcpNap", lcpNap);
-        filter.AddSearch(paging.Search, "b.USERNAME", "r.name", "b.ACCOUNTNO", "b.FULLNAME", "b.CONTACTNUMBER", "b.[ROUTER/MODEMSN]", "b.IP", "r.[group]", "b.[GROUP]");
+        var hasSearchId = filter.AddDateRangeAndSearchWithId(
+            dateColumnSql: null,
+            fromDate: null,
+            toDate: null,
+            paging.Search,
+            "b.ID",
+            ["b.USERNAME", "r.name", "b.ACCOUNTNO", "b.FULLNAME", "b.CONTACTNUMBER", "b.[ROUTER/MODEMSN]", "b.IP", "r.[group]", "b.[GROUP]"]);
 
         var whereSql = filter.BuildWhere();
-        var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY b.ID DESC", tieBreakerColumnSql: "b.ID");
+        var orderBy = OrderByHelper.PrioritizeExactId(
+            OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY b.ID DESC", tieBreakerColumnSql: "b.ID"),
+            "b.ID",
+            hasSearchId);
         var stripSecrets = includeSecrets == false;
 
         if (!forcePaged &&

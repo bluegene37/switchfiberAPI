@@ -241,10 +241,18 @@ public static class BillingDetailsEndpoints
         filter.AddEquals("LCPNAP", "LcpNap", lcpNap);
         filter.AddEquals("CONNECTIONTYPE", "ConnectionType", connectionType);
         filter.AddEqualsInt("BILLINGDAY", "BillingDay", billingDay);
-        filter.AddDateRange("DATEINSTALLED", fromDate, toDate);
-        filter.AddSearch(paging.Search, "ACCOUNTNO", "FULLNAME", "USERNAME", "CONTACTNUMBER", "[ROUTER/MODEMSN]", "IP");
+        var hasSearchId = filter.AddDateRangeAndSearchWithId(
+            "DATEINSTALLED",
+            fromDate,
+            toDate,
+            paging.Search,
+            "ID",
+            ["ACCOUNTNO", "FULLNAME", "USERNAME", "CONTACTNUMBER", "[ROUTER/MODEMSN]", "IP"]);
 
-        var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY ID DESC", tieBreakerColumnSql: "ID");
+        var orderBy = OrderByHelper.PrioritizeExactId(
+            OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY ID DESC", tieBreakerColumnSql: "ID"),
+            "ID",
+            hasSearchId);
 
         // Unpaginated GET /api/BillingDetails returns { "billingDetails": [...] } to match App.Api.dll
         return ReadQueryExecutor.ExecuteListAsync<BillingDetailDto>(

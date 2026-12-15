@@ -219,10 +219,18 @@ public static class ApplicationsEndpoints
         filter.AddEquals("Status", "Status", status);
         filter.AddEquals("Barangay", "Barangay", barangay);
         filter.AddEquals("City", "City", city);
-        filter.AddDateRange("TRY_CONVERT(datetime2, LEFT([Timestamp], 19))", fromDate, toDate);
-        filter.AddSearch(paging.Search, "applicationid", "EmailAddress", "FirstName", "LastName", "MobileNumber");
+        var hasSearchId = filter.AddDateRangeAndSearchWithId(
+            "TRY_CONVERT(datetime2, LEFT([Timestamp], 19))",
+            fromDate,
+            toDate,
+            paging.Search,
+            "Id",
+            ["applicationid", "EmailAddress", "FirstName", "LastName", "MobileNumber"]);
 
-        var orderBy = OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY Id DESC");
+        var orderBy = OrderByHelper.PrioritizeExactId(
+            OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY Id DESC"),
+            "Id",
+            hasSearchId);
         return ReadQueryExecutor.ExecuteListAsync<ApplicationDto>(
             ctx, db, SelectColumns, TableName, filter.BuildWhere(), orderBy, filter.Parameters, paging, forcePaged,
             snapshotCache: snapshotCache, cacheKey: "Applications", watermarkSql: WatermarkSql, ct: ct);

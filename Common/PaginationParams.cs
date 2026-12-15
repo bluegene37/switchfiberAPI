@@ -75,4 +75,22 @@ public static class OrderByHelper
 
         return $"ORDER BY {columnExpr} {direction}";
     }
+
+    public static string PrioritizeExactId(string orderBySql, string idColumnSql, bool hasSearchId)
+    {
+        if (!hasSearchId || string.IsNullOrWhiteSpace(idColumnSql))
+        {
+            return orderBySql;
+        }
+
+        var trimmed = orderBySql.TrimStart();
+        const string prefix = "ORDER BY ";
+        var rest = trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            ? trimmed[prefix.Length..]
+            : trimmed;
+
+        return string.IsNullOrWhiteSpace(rest)
+            ? $"ORDER BY CASE WHEN {idColumnSql} = @SearchId THEN 0 ELSE 1 END"
+            : $"ORDER BY CASE WHEN {idColumnSql} = @SearchId THEN 0 ELSE 1 END, {rest}";
+    }
 }

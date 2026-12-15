@@ -1,3 +1,4 @@
+using System.Globalization;
 using Dapper;
 
 namespace SwitchReadApi.Common;
@@ -129,6 +130,109 @@ public sealed class SqlFilterBuilder
         var clauses = string.Join(" OR ", columnsSql.Select(c => $"{c} LIKE @Search ESCAPE '\\'"));
         _conditions.Add($"({clauses})");
         Parameters.Add("Search", $"%{escaped}%");
+    }
+
+    public static bool TryParseSearchId(string? search, out int id)
+    {
+        id = 0;
+        if (string.IsNullOrWhiteSpace(search))
+        {
+            return false;
+        }
+
+        var trimmed = search.Trim();
+        if (trimmed.StartsWith('#'))
+        {
+            trimmed = trimmed[1..].Trim();
+        }
+
+        return int.TryParse(trimmed, NumberStyles.None, CultureInfo.InvariantCulture, out id) && id > 0;
+    }
+
+    public bool AddDateRangeAndSearchWithId(
+        string? dateColumnSql,
+        DateTime? fromDate,
+        DateTime? toDate,
+        string? search,
+        string idColumnSql,
+        string[] searchColumnsSql,
+        bool dateOnlyColumn = false)
+    {
+        var hasDateCol = !string.IsNullOrWhiteSpace(dateColumnSql) && (fromDate.HasValue || toDate.HasValue);
+
+        if (!TryParseSearchId(search, out var searchId))
+        {
+            if (hasDateCol)
+            {
+                AddDateRange(dateColumnSql!, fromDate, toDate, dateOnlyColumn);
+            }
+
+            AddSearch(search, searchColumnsSql);
+            return false;
+        }
+
+        Parameters.Add("SearchId", searchId);
+
+        string? likeGroup = null;
+        if (searchColumnsSql.Length > 0)
+        {
+            var trimmed = search!.Trim();
+            var likeText = trimmed.StartsWith('#') ? trimmed[1..].Trim() : trimmed;
+            if (!string.IsNullOrEmpty(likeText))
+            {
+                var escaped = EscapeLike(likeText);
+                likeGroup = "(" + string.Join(" OR ", searchColumnsSql.Select(c => $"{c} LIKE @Search ESCAPE '\\'")) + ")";
+                Parameters.Add("Search", $"%{escaped}%");
+            }
+        }
+
+        if (!hasDateCol)
+        {
+            _conditions.Add(likeGroup is not null
+                ? $"({idColumnSql} = @SearchId OR {likeGroup})"
+                : $"{idColumnSql} = @SearchId");
+            return true;
+        }
+
+        var dateConditions = new List<string>(2);
+        if (fromDate.HasValue)
+        {
+            var fromVal = dateOnlyColumn ? fromDate.Value.Date : fromDate.Value;
+            dateConditions.Add($"{dateColumnSql} >= @FromDate");
+            Parameters.Add("FromDate", fromVal);
+        }
+
+        if (toDate.HasValue)
+        {
+            if (dateOnlyColumn)
+            {
+                dateConditions.Add($"{dateColumnSql} <= @ToDate");
+                Parameters.Add("ToDate", toDate.Value.Date);
+            }
+            else
+            {
+                var toExclusive = toDate.Value.TimeOfDay == TimeSpan.Zero
+                    ? toDate.Value.Date.AddDays(1)
+                    : toDate.Value;
+                dateConditions.Add($"{dateColumnSql} < @ToDateExclusive");
+                Parameters.Add("ToDateExclusive", toExclusive);
+            }
+        }
+
+        var dateExpr = dateConditions.Count == 1
+            ? dateConditions[0]
+            : $"({string.Join(" AND ", dateConditions)})";
+
+        if (likeGroup is not null)
+        {
+            _conditions.Add($"({idColumnSql} = @SearchId OR ({dateExpr} AND {likeGroup}))");
+        }
+        else
+        {
+            _conditions.Add($"{idColumnSql} = @SearchId");
+        }
+
+        return true;
     }
 
     public void AddRawCondition(string sqlCondition)
