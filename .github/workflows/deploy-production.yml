@@ -1,0 +1,127 @@
+name: Deploy API v2 to Production (IIS)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      rollback_backup_path:
+        description: 'Optional existing server backup directory under C:\inetpub\wwwroot\_backups to restore instead of publishing'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: deploy-api-v2-production
+  cancel-in-progress: false
+
+jobs:
+  validate-and-package:
+    name: Build & Package Release Asset
+    if: github.event_name != 'workflow_dispatch' || inputs.rollback_backup_path == ''
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Restore & Build SwitchReadApi
+        run: |
+          dotnet restore SwitchReadApi.csproj
+          dotnet build SwitchReadApi.csproj --configuration Release --no-restore
+
+      - name: Publish clean release stage
+        run: |
+          dotnet publish SwitchReadApi.csproj --configuration Release --no-build --no-self-contained -o ./release-stage
+          rm -rf ./release-stage/Logs
+          find ./release-stage -type f \( -name 'web.config' -o -name 'appsettings.Staging.json' -o -name 'appsettings.Production.json' -o -name 'appsettings.Development.json' \) -delete
+
+      - name: Package zip and SHA256 checksum
+        env:
+          RELEASE_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('prod-{0}', github.run_number) }}
+        run: |
+          mkdir -p release-assets
+          ARCHIVE_NAME="switchfiber-api-v2-${RELEASE_VERSION}.zip"
+          (cd release-stage && zip -r "../release-assets/${ARCHIVE_NAME}" .)
+          (cd release-assets && sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256")
+
+      - name: Upload release package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-v2-release-assets
+          path: release-assets/
+          retention-days: 30
+
+  deploy-production:
+    name: Deploy to SwitchReadApi (IIS Production)
+    needs: validate-and-package
+    if: ${{ !cancelled() && (needs.validate-and-package.result == 'success' || needs.validate-and-package.result == 'skipped') }}
+    runs-on: [self-hosted, windows, switchfiber-api-v2]
+    environment:
+      name: production
+      url: https://api.switchfiber.ph/api/v2/health/db
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Publish or Rollback API v2 Production IIS
+        shell: powershell
+        env:
+          ROLLBACK_BACKUP_PATH: ${{ inputs.rollback_backup_path }}
+          RELEASE_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('prod-{0}', github.run_number) }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:ROLLBACK_BACKUP_PATH)) {
+              & .\publish.ps1 -Environment Production -RollbackBackupPath $env:ROLLBACK_BACKUP_PATH -ReleaseVersion "rollback-$env:RELEASE_VERSION" -CommitSha $env:COMMIT_SHA
+          } else {
+              & .\publish.ps1 -Environment Production -ReleaseVersion $env:RELEASE_VERSION -CommitSha $env:COMMIT_SHA
+          }
+
+      - name: Write deployment summary
+        if: always()
+        shell: powershell
+        run: |
+          $infoPath = "C:\inetpub\wwwroot\SwitchReadApi\release-info.json"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "## SwitchFiber API v2 (SwitchReadApi) Production Release"
+          if (Test-Path $infoPath) {
+              $info = Get-Content -Path $infoPath -Raw | ConvertFrom-Json
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- **Target:** ``C:\inetpub\wwwroot\SwitchReadApi`` (``SwitchReadApiPool``)"
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- **Version:** ``$($info.releaseVersion)``"
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- **Commit:** ``$($info.commitSha)``"
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- **Rollback:** ``$($info.isRollback)``"
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- **Deployed (UTC):** ``$($info.deployedAtUtc)``"
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- **Backup:** ``$($info.backupPath)``"
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- **Health:** https://api.switchfiber.ph/api/v2/health/db"
+          } else {
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Deployment finished without ``release-info.json``."
+          }
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [validate-and-package, deploy-production]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release package artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: api-v2-release-assets
+          path: release-assets
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+          draft: false
+          prerelease: false

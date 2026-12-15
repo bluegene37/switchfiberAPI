@@ -1,0 +1,68 @@
+name: Deploy API v2 to Staging (IIS)
+
+on:
+  push:
+    branches:
+      - staging
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-api-v2-staging
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Restore & Build SwitchReadApi
+        run: |
+          dotnet restore SwitchReadApi.csproj
+          dotnet build SwitchReadApi.csproj --configuration Release --no-restore
+
+  deploy-staging:
+    name: Deploy to SwitchReadApiStaging (IIS)
+    needs: validate
+    runs-on: [self-hosted, windows, switchfiber-api-v2]
+    environment:
+      name: staging
+      url: https://staging-api.switchfiber.ph/api/v2/health/db
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Publish API v2 to Staging IIS
+        shell: powershell
+        env:
+          RELEASE_VERSION: staging-${{ github.run_number }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          & .\publish.ps1 -Environment Staging -ReleaseVersion $env:RELEASE_VERSION -CommitSha $env:COMMIT_SHA
+
+      - name: Write deployment summary
+        if: always()
+        shell: powershell
+        run: |
+          $infoPath = "C:\inetpub\wwwroot\SwitchReadApiStaging\release-info.json"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "## SwitchFiber API v2 (SwitchReadApi) Staging Release"
+          if (Test-Path $infoPath) {
+              $info = Get-Content -Path $infoPath -Raw | ConvertFrom-Json
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- **Target:** ``C:\inetpub\wwwroot\SwitchReadApiStaging`` (``SwitchReadApiStagingPool``)"
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- **Version:** ``$($info.releaseVersion)``"
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- **Commit:** ``$($info.commitSha)``"
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- **Deployed (UTC):** ``$($info.deployedAtUtc)``"
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- **Backup:** ``$($info.backupPath)``"
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- **Health:** https://staging-api.switchfiber.ph/api/v2/health/db"
+          } else {
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Deployment finished without ``release-info.json``."
+          }

@@ -1,0 +1,35 @@
+name: API v2 CI
+
+on:
+  push:
+    branches:
+      - staging
+      - main
+  pull_request:
+    branches:
+      - staging
+      - main
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build & Publish Check (.NET 10)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Restore SwitchReadApi
+        run: dotnet restore SwitchReadApi.csproj
+
+      - name: Build SwitchReadApi (Release)
+        run: dotnet build SwitchReadApi.csproj --configuration Release --no-restore
+
+      - name: Verify publish output
+        run: dotnet publish SwitchReadApi.csproj --configuration Release --no-build --no-self-contained -o ./publish-check
