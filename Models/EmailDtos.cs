@@ -79,4 +79,6 @@ public sealed record EmailConfigStatusDto(
     bool RequireActiveActor,
     int SentTodayCount,
     bool HasRecipientAllowlist = false,
-    IReadOnlyList<string>? AllowedRecipients = null);
+    IReadOnlyList<string>? AllowedRecipients = null,
+    bool AllowManualRecipientOverride = false,
+    int MaxManualRecipients = 1);

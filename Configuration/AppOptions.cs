@@ -81,10 +81,12 @@ public sealed class EmailOptions
     public string? ReplyToEmail { get; set; }
     public string? RedirectAllTo { get; set; }
     public string? AllowedRecipients { get; set; }
+    public bool AllowManualRecipientOverride { get; set; }
     public string? SubjectPrefix { get; set; }
     public bool RequireActiveActor { get; set; } = true;
     public int TimeoutSeconds { get; set; } = 30;
     public SmtpEmailOptions Smtp { get; set; } = new();
+    public AzureEmailOptions Azure { get; set; } = new();
 }
 
 public sealed class SmtpEmailOptions
@@ -94,6 +96,13 @@ public sealed class SmtpEmailOptions
     public bool UseSsl { get; set; } = true;
     public string Username { get; set; } = string.Empty;
     public string Password { get; set; } = string.Empty;
+}
+
+public sealed class AzureEmailOptions
+{
+    public string ConnectionString { get; set; } = string.Empty;
+    public string? SenderAddress { get; set; }
+    public bool WaitForCompletion { get; set; } = true;
 }
 
 public sealed class ResendOptions

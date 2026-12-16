@@ -18,6 +18,7 @@ public static class EmailEndpoints
     private const int MaxSubjectLength = 250;
     private const int MaxMessageLength = 10_000;
     private const int MaxContractNoteLength = 1_000;
+    private const int MaxManualRecipients = 10;
 
     private static readonly HashSet<string> AllowedEntityTypes =
         new(StringComparer.OrdinalIgnoreCase) { "SUBSCRIBER", "JOB_ORDER", "SERVICE_ORDER", "GENERAL" };
@@ -116,6 +117,7 @@ public static class EmailEndpoints
                 schemaReady = false;
             }
 
+            var allowManualOverride = options.Enabled && options.AllowManualRecipientOverride;
             return Results.Ok(new EmailConfigStatusDto(
                 Enabled: enabled,
                 SchemaReady: schemaReady,
@@ -128,7 +130,9 @@ public static class EmailEndpoints
                 RequireActiveActor: options.RequireActiveActor,
                 SentTodayCount: sentTodayCount,
                 HasRecipientAllowlist: emailService.HasRecipientAllowlistConfigured(),
-                AllowedRecipients: emailService.GetAllowedRecipients()));
+                AllowedRecipients: emailService.GetAllowedRecipients(),
+                AllowManualRecipientOverride: allowManualOverride,
+                MaxManualRecipients: allowManualOverride ? MaxManualRecipients : 1));
         })
         .WithSummary("Get email gateway configuration status and schema readiness (v2)")
         .Produces<EmailConfigStatusDto>(StatusCodes.Status200OK);
@@ -295,7 +299,8 @@ public static class EmailEndpoints
                 errors["category"] = ["Category must be CUSTOMER, CONTRACT, or GENERAL."];
             }
 
-            if (!TryValidateSingleEmail(request.ToEmail, out var normalizedTo, out var emailErr))
+            var allowManualOverride = emailService.Options.Enabled && emailService.Options.AllowManualRecipientOverride;
+            if (!TryValidateRecipients(request.ToEmail, allowManualOverride, out var normalizedRecipients, out var emailErr))
             {
                 errors["toEmail"] = [emailErr ?? "Valid recipient email address is required."];
             }
@@ -348,14 +353,16 @@ public static class EmailEndpoints
                 attachments = [new EmailAttachment(attachmentName, generated.PdfBytes, "application/pdf")];
             }
 
+            var recipientDisplay = string.Join(", ", normalizedRecipients);
             var sendResult = await emailService.SendCustomerEmailAsync(
-                normalizedTo,
+                normalizedRecipients,
                 request.RecipientName,
                 request.AccountNumber,
                 rawSubject,
                 rawMessage,
                 attachments,
-                ct);
+                ct,
+                bypassAllowlist: allowManualOverride);
 
             var actor = access.Actor;
             var source = AuditRequestContext.ResolveSource(ctx);
@@ -372,7 +379,7 @@ public static class EmailEndpoints
                     JobOrderId: request.JobOrderId,
                     Category: category,
                     RecipientName: request.RecipientName,
-                    RecipientEmail: normalizedTo,
+                    RecipientEmail: recipientDisplay,
                     EffectiveRecipient: sendResult.EffectiveRecipient,
                     IsRedirected: sendResult.IsRedirected,
                     FromEmail: activeFromEmail,
@@ -396,7 +403,7 @@ public static class EmailEndpoints
                     EntityName: "EmailLog",
                     RecordId: (logId ?? 0).ToString(CultureInfo.InvariantCulture),
                     RecordKey: AuditWriter.Truncate(request.AccountNumber, 100),
-                    SecondaryKey: AuditWriter.Truncate(normalizedTo, 100),
+                    SecondaryKey: AuditWriter.Truncate(recipientDisplay, 100),
                     Action: "CREATE",
                     ChangedFields: "Status,RecipientEmail,Subject",
                     ChangesJson: JsonSerializer.Serialize(new
@@ -423,7 +430,7 @@ public static class EmailEndpoints
                 LogId: logId,
                 Attempted: sendResult.Attempted,
                 Sent: sendResult.Sent,
-                RecipientEmail: normalizedTo,
+                RecipientEmail: recipientDisplay,
                 EffectiveRecipient: sendResult.EffectiveRecipient,
                 IsRedirected: sendResult.IsRedirected,
                 Subject: effectiveSubject,
@@ -461,16 +468,17 @@ public static class EmailEndpoints
                 errors["jobOrderId"] = ["A valid Job Order ID is required."];
             }
 
-            string? normalizedTo = null;
+            var allowManualOverride = emailService.Options.Enabled && emailService.Options.AllowManualRecipientOverride;
+            IReadOnlyList<string>? normalizedOverrides = null;
             if (!string.IsNullOrWhiteSpace(request.ToEmail))
             {
-                if (!TryValidateSingleEmail(request.ToEmail, out var validEmail, out var emailErr))
+                if (!TryValidateRecipients(request.ToEmail, allowManualOverride, out var parsedOverrides, out var emailErr))
                 {
                     errors["toEmail"] = [emailErr ?? "Enter a valid recipient email address."];
                 }
                 else
                 {
-                    normalizedTo = validEmail;
+                    normalizedOverrides = parsedOverrides;
                 }
             }
 
@@ -487,17 +495,20 @@ public static class EmailEndpoints
 
             var source = AuditRequestContext.ResolveSource(ctx);
             var clientIp = AuditRequestContext.ResolveClientIp(ctx);
+            var bypassAllowlist = normalizedOverrides is { Count: > 0 } && allowManualOverride;
             var result = await workflowService.SendContractEmailAsync(
                 request.JobOrderId,
                 force: request.Force,
                 access.Actor,
                 source,
                 ct,
-                recipientEmailOverride: normalizedTo,
+                recipientEmailOverride: null,
                 customNote: trimmedNote,
                 accountNumberFallback: request.AccountNumber,
                 clientIp: clientIp,
-                triggerMode: "MANUAL");
+                triggerMode: "MANUAL",
+                recipientEmailsOverride: normalizedOverrides,
+                bypassRecipientAllowlist: bypassAllowlist);
 
             ctx.Response.Headers["X-Email-Notification"] = result.HeaderValue;
 
@@ -593,6 +604,70 @@ public static class EmailEndpoints
             string.IsNullOrWhiteSpace(displayName) ? resolvedEmail : displayName);
 
         return new EmailAccessCheck(true, verifiedActor, null);
+    }
+
+    private static bool TryValidateRecipients(
+        string? rawEmail,
+        bool allowMultiple,
+        out List<string> normalizedRecipients,
+        out string? error)
+    {
+        normalizedRecipients = [];
+        if (!allowMultiple)
+        {
+            if (!TryValidateSingleEmail(rawEmail, out var single, out error))
+            {
+                return false;
+            }
+
+            normalizedRecipients.Add(single);
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(rawEmail))
+        {
+            error = "Recipient email address is required.";
+            return false;
+        }
+
+        if (rawEmail.Contains('\r') || rawEmail.Contains('\n') || rawEmail.Contains(';'))
+        {
+            error = "Separate multiple email addresses with commas only (no semicolons or line breaks).";
+            return false;
+        }
+
+        var parts = rawEmail.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length == 0)
+        {
+            error = "Recipient email address is required.";
+            return false;
+        }
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var part in parts)
+        {
+            if (!TryValidateSingleEmail(part, out var parsed, out _))
+            {
+                error = $"Invalid email address '{part}'. Separate multiple addresses with commas (e.g. a@example.com, b@example.com).";
+                normalizedRecipients.Clear();
+                return false;
+            }
+
+            if (seen.Add(parsed))
+            {
+                normalizedRecipients.Add(parsed);
+            }
+        }
+
+        if (normalizedRecipients.Count > MaxManualRecipients)
+        {
+            error = $"Enter at most {MaxManualRecipients} comma-separated recipient email addresses at once.";
+            normalizedRecipients.Clear();
+            return false;
+        }
+
+        error = null;
+        return true;
     }
 
     private static bool TryValidateSingleEmail(string? rawEmail, out string normalized, out string? error)

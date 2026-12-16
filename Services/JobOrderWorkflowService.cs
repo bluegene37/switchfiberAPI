@@ -126,7 +126,9 @@ public sealed class JobOrderWorkflowService
         string? customNote = null,
         string? accountNumberFallback = null,
         string? clientIp = null,
-        string? triggerMode = null)
+        string? triggerMode = null,
+        IReadOnlyList<string>? recipientEmailsOverride = null,
+        bool bypassRecipientAllowlist = false)
     {
         var gate = _joLocks.GetOrAdd(jobOrderId, static _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(ct);
@@ -172,14 +174,17 @@ public sealed class JobOrderWorkflowService
                 FirstNonEmpty(jo.AccountNo, accountNumberFallback),
                 ct);
 
+            var hasExplicitList = recipientEmailsOverride is { Count: > 0 };
             var resolvedAccountNo = FirstNonEmpty(jo.AccountNo, accountNumberFallback, existingBilling?.AccountNo);
             var fallbackJoEmail = IsInternalSwitchFiberEmail(jo.EmailAddress) ? null : jo.EmailAddress;
-            var recipient = FirstNonEmpty(
-                recipientEmailOverride,
-                jo.ApplicantEmailAddress,
-                context.AppEmail,
-                existingBilling?.EmailAddress,
-                fallbackJoEmail);
+            var recipient = hasExplicitList
+                ? string.Join(", ", recipientEmailsOverride!)
+                : FirstNonEmpty(
+                    recipientEmailOverride,
+                    jo.ApplicantEmailAddress,
+                    context.AppEmail,
+                    existingBilling?.EmailAddress,
+                    fallbackJoEmail);
 
             var effectiveTriggerMode = !string.IsNullOrWhiteSpace(triggerMode)
                 ? triggerMode.Trim().ToUpperInvariant()
@@ -241,15 +246,26 @@ public sealed class JobOrderWorkflowService
             var pdfBytes = _pdfService.GeneratePdf(context.ContractData);
             var fileName = JobOrderContractPdfService.BuildPdfFilename(context.ContractData);
 
-            var sendResult = await _emailService.SendJobOrderContractAsync(
-                recipient,
-                subscriberName,
-                accountOrRef,
-                context.PlanDisplay,
-                pdfBytes,
-                fileName,
-                ct,
-                customNote);
+            var sendResult = hasExplicitList
+                ? await _emailService.SendJobOrderContractAsync(
+                    recipientEmailsOverride!,
+                    subscriberName,
+                    accountOrRef,
+                    context.PlanDisplay,
+                    pdfBytes,
+                    fileName,
+                    ct,
+                    customNote,
+                    bypassAllowlist: bypassRecipientAllowlist)
+                : await _emailService.SendJobOrderContractAsync(
+                    recipient,
+                    subscriberName,
+                    accountOrRef,
+                    context.PlanDisplay,
+                    pdfBytes,
+                    fileName,
+                    ct,
+                    customNote);
 
             string? updatedLink = jo.ContractLink;
             if (sendResult.Sent)

@@ -3,6 +3,8 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json.Serialization;
+using Azure;
+using Azure.Communication.Email;
 using MailKit.Net.Smtp;
 using MailKit.Security;
 using Microsoft.Extensions.Options;
@@ -10,6 +12,7 @@ using MimeKit;
 using MimeKit.Utils;
 using SwitchReadApi.Configuration;
 using SwitchReadApi.Models;
+using AcsEmailAttachment = Azure.Communication.Email.EmailAttachment;
 
 namespace SwitchReadApi.Services;
 
@@ -34,10 +37,14 @@ public sealed record EmailAttachment(
 
 public sealed class TransactionalEmailService
 {
+    public const string AzureProviderName = "AzureEmail";
+
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly EmailOptions _emailOptions;
     private readonly ResendOptions _resendOptions;
     private readonly ILogger<TransactionalEmailService> _logger;
+    private readonly object _azureClientLock = new();
+    private EmailClient? _azureEmailClient;
 
     public TransactionalEmailService(
         IHttpClientFactory httpClientFactory,
@@ -53,6 +60,41 @@ public sealed class TransactionalEmailService
 
     public EmailOptions Options => _emailOptions;
 
+    private static bool IsAzureEmailProvider(string? provider)
+    {
+        if (string.IsNullOrWhiteSpace(provider))
+        {
+            return false;
+        }
+
+        var p = provider.Trim();
+        return string.Equals(p, AzureProviderName, StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(p, "Azure", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(p, "Acs", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(p, "AzureCommunicationServices", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string NormalizeConfiguredProvider(string? provider)
+    {
+        var raw = string.IsNullOrWhiteSpace(provider) ? "Smtp" : provider.Trim();
+        if (string.Equals(raw, "Smtp", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Smtp";
+        }
+
+        if (string.Equals(raw, "Resend", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Resend";
+        }
+
+        if (IsAzureEmailProvider(raw))
+        {
+            return AzureProviderName;
+        }
+
+        return raw;
+    }
+
     public bool IsEffectivelyEnabled() =>
         _emailOptions.Enabled ||
         (_resendOptions.Enabled && !string.IsNullOrWhiteSpace(_resendOptions.ApiKey));
@@ -61,9 +103,7 @@ public sealed class TransactionalEmailService
     {
         if (_emailOptions.Enabled)
         {
-            return string.IsNullOrWhiteSpace(_emailOptions.Provider)
-                ? "Smtp"
-                : _emailOptions.Provider.Trim();
+            return NormalizeConfiguredProvider(_emailOptions.Provider);
         }
 
         if (_resendOptions.Enabled && !string.IsNullOrWhiteSpace(_resendOptions.ApiKey))
@@ -71,15 +111,19 @@ public sealed class TransactionalEmailService
             return "Resend";
         }
 
-        return string.IsNullOrWhiteSpace(_emailOptions.Provider)
-            ? "Smtp"
-            : _emailOptions.Provider.Trim();
+        return NormalizeConfiguredProvider(_emailOptions.Provider);
     }
 
     public string? ResolveActiveFromEmail()
     {
         if (_emailOptions.Enabled)
         {
+            if (IsAzureEmailProvider(_emailOptions.Provider) &&
+                !string.IsNullOrWhiteSpace(_emailOptions.Azure.SenderAddress))
+            {
+                return _emailOptions.Azure.SenderAddress.Trim();
+            }
+
             return string.IsNullOrWhiteSpace(_emailOptions.FromEmail) ? null : _emailOptions.FromEmail.Trim();
         }
 
@@ -216,6 +260,68 @@ public sealed class TransactionalEmailService
         CancellationToken ct,
         string? customNote = null)
     {
+        var msg = BuildJobOrderContractMessage(subscriberName, accountOrAppRef, planDisplay, customNote);
+        var attachments = new List<EmailAttachment>
+        {
+            new(pdfFilename, pdfBytes, "application/pdf")
+        };
+
+        return SendAsync(toEmail, msg.Subject, msg.Html, attachments, msg.PlainText, ct);
+    }
+
+    public Task<EmailNotificationResult> SendJobOrderContractAsync(
+        IReadOnlyList<string> toEmails,
+        string subscriberName,
+        string? accountOrAppRef,
+        string? planDisplay,
+        byte[] pdfBytes,
+        string pdfFilename,
+        CancellationToken ct,
+        string? customNote = null,
+        bool bypassAllowlist = false)
+    {
+        var msg = BuildJobOrderContractMessage(subscriberName, accountOrAppRef, planDisplay, customNote);
+        var attachments = new List<EmailAttachment>
+        {
+            new(pdfFilename, pdfBytes, "application/pdf")
+        };
+
+        return SendToRecipientsAsync(toEmails, msg.Subject, msg.Html, attachments, msg.PlainText, bypassAllowlist, ct);
+    }
+
+    public Task<EmailNotificationResult> SendCustomerEmailAsync(
+        string? toEmail,
+        string? recipientName,
+        string? accountNumber,
+        string subject,
+        string plainTextMessage,
+        IReadOnlyList<EmailAttachment>? attachments,
+        CancellationToken ct)
+    {
+        var html = BuildCustomerEmailHtml(accountNumber, plainTextMessage);
+        return SendAsync(toEmail, subject, html, attachments, plainTextMessage, ct);
+    }
+
+    public Task<EmailNotificationResult> SendCustomerEmailAsync(
+        IReadOnlyList<string> toEmails,
+        string? recipientName,
+        string? accountNumber,
+        string subject,
+        string plainTextMessage,
+        IReadOnlyList<EmailAttachment>? attachments,
+        CancellationToken ct,
+        bool bypassAllowlist = false)
+    {
+        var html = BuildCustomerEmailHtml(accountNumber, plainTextMessage);
+        return SendToRecipientsAsync(toEmails, subject, html, attachments, plainTextMessage, bypassAllowlist, ct);
+    }
+
+    private static (string Subject, string Html, string PlainText) BuildJobOrderContractMessage(
+        string subscriberName,
+        string? accountOrAppRef,
+        string? planDisplay,
+        string? customNote)
+    {
         var encodedName = WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(subscriberName) ? "Valued Subscriber" : subscriberName.Trim());
         var encodedRef = WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(accountOrAppRef) ? "N/A" : accountOrAppRef.Trim());
         var encodedPlan = WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(planDisplay) ? "SwitchFiber Internet Plan" : planDisplay.Trim());
@@ -244,29 +350,17 @@ public sealed class TransactionalEmailService
             """;
 
         var plainText = BuildContractPlainText(subscriberName, accountOrAppRef, planDisplay, customNote);
-        var attachments = new List<EmailAttachment>
-        {
-            new(pdfFilename, pdfBytes, "application/pdf")
-        };
-
-        return SendAsync(toEmail, subject, html, attachments, plainText, ct);
+        return (subject, html, plainText);
     }
 
-    public Task<EmailNotificationResult> SendCustomerEmailAsync(
-        string? toEmail,
-        string? recipientName,
-        string? accountNumber,
-        string subject,
-        string plainTextMessage,
-        IReadOnlyList<EmailAttachment>? attachments,
-        CancellationToken ct)
+    private static string BuildCustomerEmailHtml(string? accountNumber, string plainTextMessage)
     {
         var bodyParagraphs = BuildPlainTextParagraphsHtml(plainTextMessage);
         var accountRefHtml = !string.IsNullOrWhiteSpace(accountNumber)
             ? $"<p style=\"margin:0 0 8px;font-size:12px;color:#4B5563;\"><strong>Account No.:</strong> {WebUtility.HtmlEncode(accountNumber.Trim())}</p>"
             : string.Empty;
 
-        var html = $"""
+        return $"""
             <div style="font-family:Arial,Helvetica,sans-serif;max-width:640px;margin:0 auto;color:#1F2937;line-height:1.55;font-size:14px;">
               <div style="border-bottom:3px solid #D32F2F;padding-bottom:10px;margin-bottom:16px;">
                 <span style="font-size:18px;font-weight:700;color:#D32F2F;letter-spacing:0.3px;">SwitchFiber</span>
@@ -280,8 +374,6 @@ public sealed class TransactionalEmailService
               </p>
             </div>
             """;
-
-        return SendAsync(toEmail, subject, html, attachments, plainTextMessage, ct);
     }
 
     public Task<EmailNotificationResult> SendAsync(
@@ -299,12 +391,29 @@ public sealed class TransactionalEmailService
         CancellationToken ct) =>
         SendAsync(toEmail, subject, html, attachments, textBody: null, ct);
 
-    public async Task<EmailNotificationResult> SendAsync(
+    public Task<EmailNotificationResult> SendAsync(
         string? toEmail,
         string subject,
         string html,
         IReadOnlyList<EmailAttachment>? attachments,
         string? textBody,
+        CancellationToken ct) =>
+        SendToRecipientsAsync(
+            string.IsNullOrWhiteSpace(toEmail) ? [] : [toEmail.Trim()],
+            subject,
+            html,
+            attachments,
+            textBody,
+            bypassAllowlist: false,
+            ct);
+
+    public async Task<EmailNotificationResult> SendToRecipientsAsync(
+        IReadOnlyList<string> toEmails,
+        string subject,
+        string html,
+        IReadOnlyList<EmailAttachment>? attachments,
+        string? textBody,
+        bool bypassAllowlist,
         CancellationToken ct)
     {
         var useEmailSection = _emailOptions.Enabled;
@@ -326,13 +435,12 @@ public sealed class TransactionalEmailService
                 FromEmail: activeFromEmail);
         }
 
-        var provider = string.IsNullOrWhiteSpace(_emailOptions.Provider)
-            ? "Smtp"
-            : _emailOptions.Provider.Trim();
+        var provider = NormalizeConfiguredProvider(_emailOptions.Provider);
 
         if (useEmailSection &&
             !string.Equals(provider, "Smtp", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(provider, "Resend", StringComparison.OrdinalIgnoreCase))
+            !string.Equals(provider, "Resend", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(provider, AzureProviderName, StringComparison.OrdinalIgnoreCase))
         {
             return new EmailNotificationResult(
                 Attempted: false,
@@ -344,8 +452,29 @@ public sealed class TransactionalEmailService
                 FromEmail: activeFromEmail);
         }
 
-        var trimmedTo = toEmail?.Trim();
-        if (string.IsNullOrWhiteSpace(trimmedTo) || !System.Net.Mail.MailAddress.TryCreate(trimmedTo, out _))
+        var normalizedRecipients = new List<string>();
+        var seenRecipients = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (toEmails is { Count: > 0 })
+        {
+            foreach (var rawRecipient in toEmails)
+            {
+                var trimmed = rawRecipient?.Trim();
+                if (string.IsNullOrWhiteSpace(trimmed) ||
+                    !System.Net.Mail.MailAddress.TryCreate(trimmed, out var parsed) ||
+                    !string.Equals(parsed.Address, trimmed, StringComparison.OrdinalIgnoreCase))
+                {
+                    normalizedRecipients.Clear();
+                    break;
+                }
+
+                if (seenRecipients.Add(parsed.Address))
+                {
+                    normalizedRecipients.Add(parsed.Address);
+                }
+            }
+        }
+
+        if (normalizedRecipients.Count == 0)
         {
             return new EmailNotificationResult(
                 Attempted: false,
@@ -359,72 +488,84 @@ public sealed class TransactionalEmailService
 
         var effectiveSubject = FormatEffectiveSubject(subject);
 
-        IReadOnlyList<string> effectiveRecipients = [trimmedTo];
+        IReadOnlyList<string> effectiveRecipients = normalizedRecipients;
+        var intendedCsv = string.Join(", ", normalizedRecipients);
         var isRedirected = false;
         var effectiveHtml = html;
         var effectiveText = textBody;
 
-        var hasAllowlist = useEmailSection && !string.IsNullOrWhiteSpace(_emailOptions.AllowedRecipients);
-        var isAllowedRecipient = false;
-        if (hasAllowlist)
+        var effectiveBypass = useEmailSection && bypassAllowlist && _emailOptions.AllowManualRecipientOverride;
+        if (!effectiveBypass)
         {
-            if (!TryParseEmailList(_emailOptions.AllowedRecipients!, out var allowedTargets))
+            var hasAllowlist = useEmailSection && !string.IsNullOrWhiteSpace(_emailOptions.AllowedRecipients);
+            var allAllowed = false;
+            if (hasAllowlist)
             {
-                return new EmailNotificationResult(
-                    Attempted: false,
-                    Sent: false,
-                    MessageId: null,
-                    SkippedReason: "Invalid Email AllowedRecipients configuration",
-                    Error: null,
-                    Provider: activeProvider,
-                    FromEmail: activeFromEmail);
+                if (!TryParseEmailList(_emailOptions.AllowedRecipients!, out var allowedTargets))
+                {
+                    return new EmailNotificationResult(
+                        Attempted: false,
+                        Sent: false,
+                        MessageId: null,
+                        SkippedReason: "Invalid Email AllowedRecipients configuration",
+                        Error: null,
+                        Provider: activeProvider,
+                        FromEmail: activeFromEmail);
+                }
+
+                var blocked = normalizedRecipients
+                    .Where(r => !allowedTargets.Any(a => string.Equals(a, r, StringComparison.OrdinalIgnoreCase)))
+                    .ToList();
+                allAllowed = blocked.Count == 0;
+
+                if (!allAllowed && string.IsNullOrWhiteSpace(_emailOptions.RedirectAllTo))
+                {
+                    return new EmailNotificationResult(
+                        Attempted: false,
+                        Sent: false,
+                        MessageId: null,
+                        SkippedReason: $"Recipient '{string.Join(", ", blocked)}' is blocked: only allowed test email(s) can receive emails in this environment ({string.Join(", ", allowedTargets)}).",
+                        Error: null,
+                        Provider: activeProvider,
+                        FromEmail: activeFromEmail,
+                        EffectiveRecipient: null,
+                        IsRedirected: false);
+                }
             }
 
-            isAllowedRecipient = allowedTargets.Any(a =>
-                string.Equals(a, trimmedTo, StringComparison.OrdinalIgnoreCase));
-
-            if (!isAllowedRecipient && string.IsNullOrWhiteSpace(_emailOptions.RedirectAllTo))
+            if (useEmailSection && !allAllowed && !string.IsNullOrWhiteSpace(_emailOptions.RedirectAllTo))
             {
-                return new EmailNotificationResult(
-                    Attempted: false,
-                    Sent: false,
-                    MessageId: null,
-                    SkippedReason: $"Recipient '{trimmedTo}' is blocked: only allowed test email(s) can receive emails in this environment ({string.Join(", ", allowedTargets)}).",
-                    Error: null,
-                    Provider: activeProvider,
-                    FromEmail: activeFromEmail,
-                    EffectiveRecipient: null,
-                    IsRedirected: false);
-            }
-        }
+                if (!TryParseEmailList(_emailOptions.RedirectAllTo, out var redirectTargets))
+                {
+                    return new EmailNotificationResult(
+                        Attempted: false,
+                        Sent: false,
+                        MessageId: null,
+                        SkippedReason: "Invalid Email RedirectAllTo configuration",
+                        Error: null,
+                        Provider: activeProvider,
+                        FromEmail: activeFromEmail);
+                }
 
-        if (useEmailSection && !isAllowedRecipient && !string.IsNullOrWhiteSpace(_emailOptions.RedirectAllTo))
-        {
-            if (!TryParseEmailList(_emailOptions.RedirectAllTo, out var redirectTargets))
-            {
-                return new EmailNotificationResult(
-                    Attempted: false,
-                    Sent: false,
-                    MessageId: null,
-                    SkippedReason: "Invalid Email RedirectAllTo configuration",
-                    Error: null,
-                    Provider: activeProvider,
-                    FromEmail: activeFromEmail);
-            }
-
-            effectiveRecipients = redirectTargets;
-            isRedirected = effectiveRecipients.Count != 1 ||
-                           !string.Equals(effectiveRecipients[0], trimmedTo, StringComparison.OrdinalIgnoreCase);
-            effectiveHtml = $"<p><em>[Redirected from intended recipient: {WebUtility.HtmlEncode(trimmedTo)}]</em></p>{html}";
-            if (!string.IsNullOrWhiteSpace(effectiveText))
-            {
-                effectiveText = $"[Redirected from intended recipient: {trimmedTo}]\n\n{effectiveText}";
+                effectiveRecipients = redirectTargets;
+                isRedirected = effectiveRecipients.Count != normalizedRecipients.Count ||
+                               !effectiveRecipients.All(r => normalizedRecipients.Any(n => string.Equals(n, r, StringComparison.OrdinalIgnoreCase)));
+                effectiveHtml = $"<p><em>[Redirected from intended recipient: {WebUtility.HtmlEncode(intendedCsv)}]</em></p>{html}";
+                if (!string.IsNullOrWhiteSpace(effectiveText))
+                {
+                    effectiveText = $"[Redirected from intended recipient: {intendedCsv}]\n\n{effectiveText}";
+                }
             }
         }
 
         if (useEmailSection && string.Equals(provider, "Smtp", StringComparison.OrdinalIgnoreCase))
         {
             return await SendViaSmtpAsync(effectiveRecipients, effectiveSubject, effectiveHtml, effectiveText, attachments, isRedirected, ct);
+        }
+
+        if (useEmailSection && string.Equals(provider, AzureProviderName, StringComparison.OrdinalIgnoreCase))
+        {
+            return await SendViaAzureAsync(effectiveRecipients, effectiveSubject, effectiveHtml, effectiveText, attachments, isRedirected, ct);
         }
 
         return await SendViaResendAsync(
@@ -722,6 +863,261 @@ public sealed class TransactionalEmailService
                 IsRedirected: isRedirected);
         }
     }
+
+    private bool TryGetOrCreateAzureClient(string connectionString, out EmailClient? client, out string? error)
+    {
+        var existing = Volatile.Read(ref _azureEmailClient);
+        if (existing is not null)
+        {
+            client = existing;
+            error = null;
+            return true;
+        }
+
+        lock (_azureClientLock)
+        {
+            if (_azureEmailClient is not null)
+            {
+                client = _azureEmailClient;
+                error = null;
+                return true;
+            }
+
+            try
+            {
+                _azureEmailClient = new EmailClient(connectionString);
+                client = _azureEmailClient;
+                error = null;
+                return true;
+            }
+            catch (Exception ex) when (ex is ArgumentException or FormatException or InvalidOperationException)
+            {
+                _logger.LogWarning("Invalid Azure Email ConnectionString configuration.");
+                client = null;
+                error = "Invalid Azure Email ConnectionString configuration";
+                return false;
+            }
+        }
+    }
+
+    private async Task<EmailNotificationResult> SendViaAzureAsync(
+        IReadOnlyList<string> toEmails,
+        string subject,
+        string html,
+        string? textBody,
+        IReadOnlyList<EmailAttachment>? attachments,
+        bool isRedirected,
+        CancellationToken ct)
+    {
+        var azure = _emailOptions.Azure;
+        var effectiveRecipientsCsv = string.Join(", ", toEmails);
+        var fromEmail = !string.IsNullOrWhiteSpace(azure.SenderAddress)
+            ? azure.SenderAddress.Trim()
+            : _emailOptions.FromEmail?.Trim();
+
+        if (string.IsNullOrWhiteSpace(azure.ConnectionString))
+        {
+            return new EmailNotificationResult(
+                Attempted: false,
+                Sent: false,
+                MessageId: null,
+                SkippedReason: "Azure Email connection string not configured",
+                Error: null,
+                Provider: AzureProviderName,
+                FromEmail: fromEmail,
+                EffectiveRecipient: effectiveRecipientsCsv,
+                IsRedirected: isRedirected);
+        }
+
+        if (string.IsNullOrWhiteSpace(fromEmail) ||
+            !System.Net.Mail.MailAddress.TryCreate(fromEmail, out var parsedFrom) ||
+            !string.Equals(parsedFrom.Address, fromEmail, StringComparison.OrdinalIgnoreCase))
+        {
+            return new EmailNotificationResult(
+                Attempted: false,
+                Sent: false,
+                MessageId: null,
+                SkippedReason: "Invalid Azure Email SenderAddress/FromEmail configuration",
+                Error: null,
+                Provider: AzureProviderName,
+                FromEmail: fromEmail,
+                EffectiveRecipient: effectiveRecipientsCsv,
+                IsRedirected: isRedirected);
+        }
+
+        if (!TryGetOrCreateAzureClient(azure.ConnectionString.Trim(), out var client, out var clientErr) ||
+            client is null)
+        {
+            return new EmailNotificationResult(
+                Attempted: false,
+                Sent: false,
+                MessageId: null,
+                SkippedReason: clientErr ?? "Invalid Azure Email ConnectionString configuration",
+                Error: null,
+                Provider: AzureProviderName,
+                FromEmail: parsedFrom.Address,
+                EffectiveRecipient: effectiveRecipientsCsv,
+                IsRedirected: isRedirected);
+        }
+
+        var content = new EmailContent(subject)
+        {
+            Html = html
+        };
+        if (!string.IsNullOrWhiteSpace(textBody))
+        {
+            content.PlainText = textBody;
+        }
+
+        var recipients = new EmailRecipients(toEmails.Select(static addr => new EmailAddress(addr)).ToList());
+        var message = new EmailMessage(parsedFrom.Address, recipients, content);
+
+        if (!string.IsNullOrWhiteSpace(_emailOptions.ReplyToEmail) &&
+            System.Net.Mail.MailAddress.TryCreate(_emailOptions.ReplyToEmail.Trim(), out var parsedReplyTo))
+        {
+            var replyToDisplay = string.IsNullOrWhiteSpace(_emailOptions.FromName)
+                ? null
+                : _emailOptions.FromName.Trim();
+            message.ReplyTo.Add(string.IsNullOrWhiteSpace(replyToDisplay)
+                ? new EmailAddress(parsedReplyTo.Address)
+                : new EmailAddress(parsedReplyTo.Address, replyToDisplay));
+        }
+
+        if (attachments is { Count: > 0 })
+        {
+            foreach (var attachment in attachments)
+            {
+                var contentType = string.IsNullOrWhiteSpace(attachment.ContentType)
+                    ? "application/octet-stream"
+                    : attachment.ContentType.Trim();
+                message.Attachments.Add(new AcsEmailAttachment(
+                    attachment.Filename,
+                    contentType,
+                    BinaryData.FromBytes(attachment.Content)));
+            }
+        }
+
+        var timeoutSec = Math.Clamp(_emailOptions.TimeoutSeconds, 5, 120);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        linkedCts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
+
+        try
+        {
+            var operation = await client.SendAsync(WaitUntil.Started, message, linkedCts.Token);
+            var operationId = string.IsNullOrWhiteSpace(operation.Id) ? null : operation.Id;
+            if (!azure.WaitForCompletion)
+            {
+                return new EmailNotificationResult(
+                    Attempted: true,
+                    Sent: true,
+                    MessageId: operationId,
+                    SkippedReason: null,
+                    Error: null,
+                    Provider: AzureProviderName,
+                    FromEmail: parsedFrom.Address,
+                    EffectiveRecipient: effectiveRecipientsCsv,
+                    IsRedirected: isRedirected);
+            }
+
+            Response<EmailSendResult> completed;
+            try
+            {
+                completed = await operation.WaitForCompletionAsync(linkedCts.Token);
+            }
+            catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Timed out waiting for Azure Email completion for '{Subject}' (operationId={OperationId}).",
+                    subject,
+                    operationId);
+                var timeoutErr = operationId is null
+                    ? "Timed out waiting for Azure Email completion"
+                    : $"Timed out waiting for Azure Email completion (accepted; operationId={operationId})";
+                return new EmailNotificationResult(
+                    Attempted: true,
+                    Sent: false,
+                    MessageId: operationId,
+                    SkippedReason: null,
+                    Error: TruncateError(timeoutErr),
+                    Provider: AzureProviderName,
+                    FromEmail: parsedFrom.Address,
+                    EffectiveRecipient: effectiveRecipientsCsv,
+                    IsRedirected: isRedirected);
+            }
+
+            var status = completed.Value.Status;
+            if (status == EmailSendStatus.Succeeded)
+            {
+                return new EmailNotificationResult(
+                    Attempted: true,
+                    Sent: true,
+                    MessageId: operationId,
+                    SkippedReason: null,
+                    Error: null,
+                    Provider: AzureProviderName,
+                    FromEmail: parsedFrom.Address,
+                    EffectiveRecipient: effectiveRecipientsCsv,
+                    IsRedirected: isRedirected);
+            }
+
+            _logger.LogWarning(
+                "Azure Email send did not succeed for '{Subject}' (operationId={OperationId}, status={Status}).",
+                subject,
+                operationId,
+                status);
+            return new EmailNotificationResult(
+                Attempted: true,
+                Sent: false,
+                MessageId: operationId,
+                SkippedReason: null,
+                Error: TruncateError($"Azure Email status: {status}"),
+                Provider: AzureProviderName,
+                FromEmail: parsedFrom.Address,
+                EffectiveRecipient: effectiveRecipientsCsv,
+                IsRedirected: isRedirected);
+        }
+        catch (RequestFailedException ex)
+        {
+            var firstLine = (ex.Message ?? string.Empty)
+                .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                .FirstOrDefault()?.Trim() ?? "Request failed";
+            var code = string.IsNullOrWhiteSpace(ex.ErrorCode) ? "RequestFailed" : ex.ErrorCode.Trim();
+            _logger.LogWarning(
+                ex,
+                "Azure Email send failed for '{Subject}' (status={Status}, code={ErrorCode}).",
+                subject,
+                ex.Status,
+                code);
+            return new EmailNotificationResult(
+                Attempted: true,
+                Sent: false,
+                MessageId: null,
+                SkippedReason: null,
+                Error: TruncateError($"{code} (HTTP {ex.Status}): {firstLine}"),
+                Provider: AzureProviderName,
+                FromEmail: parsedFrom.Address,
+                EffectiveRecipient: effectiveRecipientsCsv,
+                IsRedirected: isRedirected);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex, "Azure Email request failed for '{Subject}'.", subject);
+            return new EmailNotificationResult(
+                Attempted: true,
+                Sent: false,
+                MessageId: null,
+                SkippedReason: null,
+                Error: TruncateError($"{ex.GetType().Name}: {ex.Message}"),
+                Provider: AzureProviderName,
+                FromEmail: parsedFrom.Address,
+                EffectiveRecipient: effectiveRecipientsCsv,
+                IsRedirected: isRedirected);
+        }
+    }
+
+    private static string TruncateError(string raw) =>
+        raw.Length > 200 ? raw[..200] : raw;
 
     private static string BuildPlainTextParagraphsHtml(string plainText)
     {
