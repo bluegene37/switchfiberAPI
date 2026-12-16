@@ -77,4 +77,6 @@ public sealed record EmailConfigStatusDto(
     bool HasRedirectOverride,
     bool HasSubjectPrefix,
     bool RequireActiveActor,
-    int SentTodayCount);
+    int SentTodayCount,
+    bool HasRecipientAllowlist = false,
+    IReadOnlyList<string>? AllowedRecipients = null);

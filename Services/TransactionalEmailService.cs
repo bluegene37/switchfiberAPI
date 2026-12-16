@@ -111,6 +111,21 @@ public sealed class TransactionalEmailService
             ? $"{_emailOptions.SubjectPrefix}{subject}"
             : subject;
 
+    public bool HasRecipientAllowlistConfigured() =>
+        _emailOptions.Enabled && !string.IsNullOrWhiteSpace(_emailOptions.AllowedRecipients);
+
+    public IReadOnlyList<string> GetAllowedRecipients()
+    {
+        if (!HasRecipientAllowlistConfigured())
+        {
+            return [];
+        }
+
+        return TryParseEmailList(_emailOptions.AllowedRecipients!, out var parsed)
+            ? parsed
+            : [];
+    }
+
     public static string BuildContractSubject(string? accountOrAppRef) =>
         string.IsNullOrWhiteSpace(accountOrAppRef)
             ? "Your SwitchFiber Subscription Agreement"
@@ -349,7 +364,41 @@ public sealed class TransactionalEmailService
         var effectiveHtml = html;
         var effectiveText = textBody;
 
-        if (useEmailSection && !string.IsNullOrWhiteSpace(_emailOptions.RedirectAllTo))
+        var hasAllowlist = useEmailSection && !string.IsNullOrWhiteSpace(_emailOptions.AllowedRecipients);
+        var isAllowedRecipient = false;
+        if (hasAllowlist)
+        {
+            if (!TryParseEmailList(_emailOptions.AllowedRecipients!, out var allowedTargets))
+            {
+                return new EmailNotificationResult(
+                    Attempted: false,
+                    Sent: false,
+                    MessageId: null,
+                    SkippedReason: "Invalid Email AllowedRecipients configuration",
+                    Error: null,
+                    Provider: activeProvider,
+                    FromEmail: activeFromEmail);
+            }
+
+            isAllowedRecipient = allowedTargets.Any(a =>
+                string.Equals(a, trimmedTo, StringComparison.OrdinalIgnoreCase));
+
+            if (!isAllowedRecipient && string.IsNullOrWhiteSpace(_emailOptions.RedirectAllTo))
+            {
+                return new EmailNotificationResult(
+                    Attempted: false,
+                    Sent: false,
+                    MessageId: null,
+                    SkippedReason: $"Recipient '{trimmedTo}' is blocked: only allowed test email(s) can receive emails in this environment ({string.Join(", ", allowedTargets)}).",
+                    Error: null,
+                    Provider: activeProvider,
+                    FromEmail: activeFromEmail,
+                    EffectiveRecipient: null,
+                    IsRedirected: false);
+            }
+        }
+
+        if (useEmailSection && !isAllowedRecipient && !string.IsNullOrWhiteSpace(_emailOptions.RedirectAllTo))
         {
             if (!TryParseEmailList(_emailOptions.RedirectAllTo, out var redirectTargets))
             {

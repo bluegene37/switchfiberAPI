@@ -80,6 +80,7 @@ public sealed class EmailOptions
     public string FromName { get; set; } = "SwitchFiber Support";
     public string? ReplyToEmail { get; set; }
     public string? RedirectAllTo { get; set; }
+    public string? AllowedRecipients { get; set; }
     public string? SubjectPrefix { get; set; }
     public bool RequireActiveActor { get; set; } = true;
     public int TimeoutSeconds { get; set; } = 30;

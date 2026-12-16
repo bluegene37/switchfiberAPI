@@ -126,7 +126,9 @@ public static class EmailEndpoints
                 HasRedirectOverride: options.Enabled && !string.IsNullOrWhiteSpace(options.RedirectAllTo),
                 HasSubjectPrefix: options.Enabled && !string.IsNullOrWhiteSpace(options.SubjectPrefix),
                 RequireActiveActor: options.RequireActiveActor,
-                SentTodayCount: sentTodayCount));
+                SentTodayCount: sentTodayCount,
+                HasRecipientAllowlist: emailService.HasRecipientAllowlistConfigured(),
+                AllowedRecipients: emailService.GetAllowedRecipients()));
         })
         .WithSummary("Get email gateway configuration status and schema readiness (v2)")
         .Produces<EmailConfigStatusDto>(StatusCodes.Status200OK);
