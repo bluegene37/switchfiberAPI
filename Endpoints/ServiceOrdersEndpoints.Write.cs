@@ -241,11 +241,12 @@ public static partial class ServiceOrdersEndpoints
             SqlConnectionFactory db,
             ServiceOrderImageStorage imageStorage,
             TransactionalEmailService emailService,
+            EmailLogWriter emailLogWriter,
             AuditWriter auditWriter,
             AuditUserCache userCache,
             IOutputCacheStore outputCacheStore,
             CancellationToken ct) =>
-            CreateServiceOrderAsync(ctx, db, imageStorage, emailService, auditWriter, userCache, outputCacheStore, ct))
+            CreateServiceOrderAsync(ctx, db, imageStorage, emailService, emailLogWriter, auditWriter, userCache, outputCacheStore, ct))
         .DisableAntiforgery()
         .WithServiceOrderWriteRequestBody("ServiceOrder payload (application/json or multipart/form-data with optional image files)")
         .WithSummary("Create a ServiceOrder (supports application/json and multipart/form-data image uploads)")
@@ -258,11 +259,12 @@ public static partial class ServiceOrdersEndpoints
             SqlConnectionFactory db,
             ServiceOrderImageStorage imageStorage,
             TransactionalEmailService emailService,
+            EmailLogWriter emailLogWriter,
             AuditWriter auditWriter,
             AuditUserCache userCache,
             IOutputCacheStore outputCacheStore,
             CancellationToken ct) =>
-            UpdateServiceOrderAsync(id, ctx, db, imageStorage, emailService, auditWriter, userCache, outputCacheStore, ct))
+            UpdateServiceOrderAsync(id, ctx, db, imageStorage, emailService, emailLogWriter, auditWriter, userCache, outputCacheStore, ct))
         .DisableAntiforgery()
         .WithServiceOrderWriteRequestBody("Partial ServiceOrder fields and/or image uploads or delete flags")
         .WithSummary("Partially update a ServiceOrder while preserving omitted fields and images")
@@ -276,11 +278,12 @@ public static partial class ServiceOrdersEndpoints
             SqlConnectionFactory db,
             ServiceOrderImageStorage imageStorage,
             TransactionalEmailService emailService,
+            EmailLogWriter emailLogWriter,
             AuditWriter auditWriter,
             AuditUserCache userCache,
             IOutputCacheStore outputCacheStore,
             CancellationToken ct) =>
-            UpdateServiceOrderAsync(id, ctx, db, imageStorage, emailService, auditWriter, userCache, outputCacheStore, ct))
+            UpdateServiceOrderAsync(id, ctx, db, imageStorage, emailService, emailLogWriter, auditWriter, userCache, outputCacheStore, ct))
         .DisableAntiforgery()
         .WithServiceOrderWriteRequestBody("ServiceOrder fields and/or image uploads or delete flags")
         .WithSummary("Update a ServiceOrder safely while preserving omitted fields and images")
@@ -294,6 +297,7 @@ public static partial class ServiceOrdersEndpoints
         SqlConnectionFactory db,
         ServiceOrderImageStorage imageStorage,
         TransactionalEmailService emailService,
+        EmailLogWriter emailLogWriter,
         AuditWriter auditWriter,
         AuditUserCache userCache,
         IOutputCacheStore outputCacheStore,
@@ -525,6 +529,26 @@ public static partial class ServiceOrdersEndpoints
         var emailResult = await emailService.SendServiceOrderCreatedAsync(created, ct);
         ctx.Response.Headers["X-Email-Notification"] = emailResult.HeaderValue;
 
+        if (emailResult.Attempted || !string.IsNullOrWhiteSpace(created.EmailAddress))
+        {
+            var actor = await AuditRequestContext.ResolveActorAsync(
+                ctx,
+                created.ModifiedBy ?? created.UserEmail ?? created.RequestedBy,
+                userCache,
+                ct);
+            await LogServiceOrderEmailAsync(
+                ctx,
+                emailService,
+                emailLogWriter,
+                created,
+                category: "SERVICE_ORDER_CREATED",
+                subject: $"Your Service Order (#{created.Id.ToString(CultureInfo.InvariantCulture)}) has been received",
+                bodyPreview: $"Service Order #{created.Id.ToString(CultureInfo.InvariantCulture)} received ({created.Concern ?? "Support Request"}).",
+                emailResult,
+                actor,
+                ct);
+        }
+
         return Results.Created($"/api/v2/ServiceOrders/{created.Id}", created);
     }
 
@@ -534,6 +558,7 @@ public static partial class ServiceOrdersEndpoints
         SqlConnectionFactory db,
         ServiceOrderImageStorage imageStorage,
         TransactionalEmailService emailService,
+        EmailLogWriter emailLogWriter,
         AuditWriter auditWriter,
         AuditUserCache userCache,
         IOutputCacheStore outputCacheStore,
@@ -781,6 +806,26 @@ public static partial class ServiceOrdersEndpoints
         {
             var emailResult = await emailService.SendServiceOrderRescheduledAsync(updated, ct);
             ctx.Response.Headers["X-Email-Notification"] = emailResult.HeaderValue;
+
+            if (emailResult.Attempted || !string.IsNullOrWhiteSpace(updated.EmailAddress))
+            {
+                var actor = await AuditRequestContext.ResolveActorAsync(
+                    ctx,
+                    hasExplicitActorField ? (updated.ModifiedBy ?? updated.UserEmail ?? updated.RequestedBy) : null,
+                    userCache,
+                    ct);
+                await LogServiceOrderEmailAsync(
+                    ctx,
+                    emailService,
+                    emailLogWriter,
+                    updated,
+                    category: "SERVICE_ORDER_RESCHEDULED",
+                    subject: $"Service Order (#{updated.Id.ToString(CultureInfo.InvariantCulture)}) — Reschedule Request Received",
+                    bodyPreview: $"Service Order #{updated.Id.ToString(CultureInfo.InvariantCulture)} updated for rescheduling ({updated.Concern ?? "Support Request"}).",
+                    emailResult,
+                    actor,
+                    ct);
+            }
         }
 
         return Results.Ok(updated);
@@ -1263,6 +1308,44 @@ public static partial class ServiceOrdersEndpoints
 
         return null;
     }
+
+    private static Task LogServiceOrderEmailAsync(
+        HttpContext ctx,
+        TransactionalEmailService emailService,
+        EmailLogWriter emailLogWriter,
+        ServiceOrderDto order,
+        string category,
+        string subject,
+        string bodyPreview,
+        EmailNotificationResult result,
+        ResolvedAuditActor actor,
+        CancellationToken ct) =>
+        emailLogWriter.TryInsertAsync(
+            new EmailLogInsert(
+                EntityType: "SERVICE_ORDER",
+                EntityId: order.Id.ToString(CultureInfo.InvariantCulture),
+                AccountNumber: order.AccountNumber,
+                JobOrderId: null,
+                Category: category,
+                RecipientName: order.FullName,
+                RecipientEmail: string.IsNullOrWhiteSpace(order.EmailAddress) ? "(none)" : order.EmailAddress.Trim(),
+                EffectiveRecipient: result.EffectiveRecipient,
+                IsRedirected: result.IsRedirected,
+                FromEmail: result.FromEmail ?? emailService.ResolveActiveFromEmail(),
+                Subject: emailService.FormatEffectiveSubject(subject),
+                BodyPreview: bodyPreview,
+                BodyText: bodyPreview,
+                AttachmentName: null,
+                Provider: result.Provider ?? emailService.ResolveActiveProviderName(),
+                ProviderMessageId: result.MessageId,
+                Status: EmailLogWriter.MapStatus(result),
+                ErrorMessage: result.Error ?? result.SkippedReason,
+                TriggerMode: "AUTO",
+                SentByEmail: actor.ActorEmail,
+                SentByName: actor.ActorName,
+                Source: AuditRequestContext.ResolveSource(ctx),
+                ClientIp: AuditRequestContext.ResolveClientIp(ctx)),
+            ct);
 
     private static string? GetExistingSlotPath(ServiceOrderDto dto, ServiceOrderImageSlotSpec slot) =>
         slot.SlotName switch

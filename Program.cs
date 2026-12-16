@@ -36,6 +36,7 @@ builder.Services.AddSingleton<SqlConnectionFactory>();
 builder.Services.AddSingleton<WatermarkSnapshotCache>();
 builder.Services.AddSingleton<AuditUserCache>();
 builder.Services.AddSingleton<AuditWriter>();
+builder.Services.AddSingleton<EmailLogWriter>();
 builder.Services.AddSingleton<ServiceOrderImageStorage>();
 builder.Services.AddHttpClient("Resend");
 builder.Services.AddHttpClient("Semaphore");
@@ -299,5 +300,6 @@ app.MapTeamsEndpoints();
 app.MapAssignmentsEndpoints();
 app.MapWorkClocksEndpoints();
 app.MapSmsEndpoints();
+app.MapEmailEndpoints();
 
 app.Run();

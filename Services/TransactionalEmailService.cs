@@ -18,7 +18,11 @@ public sealed record EmailNotificationResult(
     bool Sent,
     string? MessageId,
     string? SkippedReason,
-    string? Error)
+    string? Error,
+    string? Provider = null,
+    string? FromEmail = null,
+    string? EffectiveRecipient = null,
+    bool IsRedirected = false)
 {
     public string HeaderValue => Sent ? "sent" : Attempted ? "failed" : "skipped";
 }
@@ -45,6 +49,100 @@ public sealed class TransactionalEmailService
         _emailOptions = emailOptions.Value;
         _resendOptions = resendOptions.Value;
         _logger = logger;
+    }
+
+    public EmailOptions Options => _emailOptions;
+
+    public bool IsEffectivelyEnabled() =>
+        _emailOptions.Enabled ||
+        (_resendOptions.Enabled && !string.IsNullOrWhiteSpace(_resendOptions.ApiKey));
+
+    public string ResolveActiveProviderName()
+    {
+        if (_emailOptions.Enabled)
+        {
+            return string.IsNullOrWhiteSpace(_emailOptions.Provider)
+                ? "Smtp"
+                : _emailOptions.Provider.Trim();
+        }
+
+        if (_resendOptions.Enabled && !string.IsNullOrWhiteSpace(_resendOptions.ApiKey))
+        {
+            return "Resend";
+        }
+
+        return string.IsNullOrWhiteSpace(_emailOptions.Provider)
+            ? "Smtp"
+            : _emailOptions.Provider.Trim();
+    }
+
+    public string? ResolveActiveFromEmail()
+    {
+        if (_emailOptions.Enabled)
+        {
+            return string.IsNullOrWhiteSpace(_emailOptions.FromEmail) ? null : _emailOptions.FromEmail.Trim();
+        }
+
+        if (_resendOptions.Enabled && !string.IsNullOrWhiteSpace(_resendOptions.ApiKey))
+        {
+            return string.IsNullOrWhiteSpace(_resendOptions.FromEmail) ? null : _resendOptions.FromEmail.Trim();
+        }
+
+        return string.IsNullOrWhiteSpace(_emailOptions.FromEmail) ? null : _emailOptions.FromEmail.Trim();
+    }
+
+    public string? ResolveActiveFromName()
+    {
+        if (_emailOptions.Enabled)
+        {
+            return string.IsNullOrWhiteSpace(_emailOptions.FromName) ? null : _emailOptions.FromName.Trim();
+        }
+
+        if (_resendOptions.Enabled && !string.IsNullOrWhiteSpace(_resendOptions.ApiKey))
+        {
+            return string.IsNullOrWhiteSpace(_resendOptions.FromName) ? null : _resendOptions.FromName.Trim();
+        }
+
+        return string.IsNullOrWhiteSpace(_emailOptions.FromName) ? null : _emailOptions.FromName.Trim();
+    }
+
+    public string FormatEffectiveSubject(string subject) =>
+        _emailOptions.Enabled && !string.IsNullOrWhiteSpace(_emailOptions.SubjectPrefix)
+            ? $"{_emailOptions.SubjectPrefix}{subject}"
+            : subject;
+
+    public static string BuildContractSubject(string? accountOrAppRef) =>
+        string.IsNullOrWhiteSpace(accountOrAppRef)
+            ? "Your SwitchFiber Subscription Agreement"
+            : $"Your SwitchFiber Subscription Agreement ({accountOrAppRef.Trim()})";
+
+    public static string BuildContractPlainText(
+        string subscriberName,
+        string? accountOrAppRef,
+        string? planDisplay,
+        string? customNote = null)
+    {
+        var displayName = string.IsNullOrWhiteSpace(subscriberName) ? "Valued Subscriber" : subscriberName.Trim();
+        var displayRef = string.IsNullOrWhiteSpace(accountOrAppRef) ? "N/A" : accountOrAppRef.Trim();
+        var displayPlan = string.IsNullOrWhiteSpace(planDisplay) ? "SwitchFiber Internet Plan" : planDisplay.Trim();
+        var noteBlock = !string.IsNullOrWhiteSpace(customNote)
+            ? $"\nNote from SwitchFiber:\n{customNote.Trim()}\n"
+            : string.Empty;
+
+        return $"""
+            Dear {displayName},
+            {noteBlock}
+            Thank you for choosing SwitchFiber! Your internet installation has been completed.
+
+            Attached to this email is your official Subscription Agreement & Terms and Conditions PDF copy for your records:
+            - Reference / Account No.: {displayRef}
+            - Selected Plan: {displayPlan}
+
+            If you have any questions or concerns, please contact our customer service at 09154077565 / 09154077555 or visit www.switchfiber.ph.
+
+            Regards,
+            SwitchFiber Support
+            """;
     }
 
     public Task<EmailNotificationResult> SendServiceOrderCreatedAsync(ServiceOrderDto order, CancellationToken ct)
@@ -100,18 +198,26 @@ public sealed class TransactionalEmailService
         string? planDisplay,
         byte[] pdfBytes,
         string pdfFilename,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? customNote = null)
     {
         var encodedName = WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(subscriberName) ? "Valued Subscriber" : subscriberName.Trim());
         var encodedRef = WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(accountOrAppRef) ? "N/A" : accountOrAppRef.Trim());
         var encodedPlan = WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(planDisplay) ? "SwitchFiber Internet Plan" : planDisplay.Trim());
 
-        var subject = string.IsNullOrWhiteSpace(accountOrAppRef)
-            ? "Your SwitchFiber Subscription Agreement"
-            : $"Your SwitchFiber Subscription Agreement ({accountOrAppRef.Trim()})";
+        var subject = BuildContractSubject(accountOrAppRef);
+        var noteHtml = !string.IsNullOrWhiteSpace(customNote)
+            ? $"""
+               <div style="margin:12px 0;padding:12px 14px;border-left:4px solid #D32F2F;background-color:#F9FAFB;color:#1F2937;">
+                 <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.4px;color:#D32F2F;margin-bottom:4px;">Message from SwitchFiber</div>
+                 <div>{FormatInlineLineBreaksHtml(customNote.Trim())}</div>
+               </div>
+               """
+            : string.Empty;
 
         var html = $"""
             <p>Dear {encodedName},</p>
+            {noteHtml}
             <p>Thank you for choosing <strong>SwitchFiber</strong>! Your internet installation has been completed.</p>
             <p>Attached to this email is your official <strong>Subscription Agreement &amp; Terms and Conditions</strong> PDF copy for your records:</p>
             <ul>
@@ -122,12 +228,45 @@ public sealed class TransactionalEmailService
             <p>Regards,<br/>SwitchFiber Support</p>
             """;
 
+        var plainText = BuildContractPlainText(subscriberName, accountOrAppRef, planDisplay, customNote);
         var attachments = new List<EmailAttachment>
         {
             new(pdfFilename, pdfBytes, "application/pdf")
         };
 
-        return SendAsync(toEmail, subject, html, attachments, ct);
+        return SendAsync(toEmail, subject, html, attachments, plainText, ct);
+    }
+
+    public Task<EmailNotificationResult> SendCustomerEmailAsync(
+        string? toEmail,
+        string? recipientName,
+        string? accountNumber,
+        string subject,
+        string plainTextMessage,
+        IReadOnlyList<EmailAttachment>? attachments,
+        CancellationToken ct)
+    {
+        var bodyParagraphs = BuildPlainTextParagraphsHtml(plainTextMessage);
+        var accountRefHtml = !string.IsNullOrWhiteSpace(accountNumber)
+            ? $"<p style=\"margin:0 0 8px;font-size:12px;color:#4B5563;\"><strong>Account No.:</strong> {WebUtility.HtmlEncode(accountNumber.Trim())}</p>"
+            : string.Empty;
+
+        var html = $"""
+            <div style="font-family:Arial,Helvetica,sans-serif;max-width:640px;margin:0 auto;color:#1F2937;line-height:1.55;font-size:14px;">
+              <div style="border-bottom:3px solid #D32F2F;padding-bottom:10px;margin-bottom:16px;">
+                <span style="font-size:18px;font-weight:700;color:#D32F2F;letter-spacing:0.3px;">SwitchFiber</span>
+                <span style="font-size:12px;color:#6B7280;margin-left:8px;">Customer Support</span>
+              </div>
+              {bodyParagraphs}
+              <hr style="border:none;border-top:1px solid #E5E7EB;margin:20px 0 12px;" />
+              {accountRefHtml}
+              <p style="margin:0;font-size:12px;color:#6B7280;">
+                SwitchFiber Support &bull; 09154077565 / 09154077555 &bull; www.switchfiber.ph
+              </p>
+            </div>
+            """;
+
+        return SendAsync(toEmail, subject, html, attachments, plainTextMessage, ct);
     }
 
     public Task<EmailNotificationResult> SendAsync(
@@ -135,19 +274,30 @@ public sealed class TransactionalEmailService
         string subject,
         string html,
         CancellationToken ct) =>
-        SendAsync(toEmail, subject, html, attachments: null, ct);
+        SendAsync(toEmail, subject, html, attachments: null, textBody: null, ct);
+
+    public Task<EmailNotificationResult> SendAsync(
+        string? toEmail,
+        string subject,
+        string html,
+        IReadOnlyList<EmailAttachment>? attachments,
+        CancellationToken ct) =>
+        SendAsync(toEmail, subject, html, attachments, textBody: null, ct);
 
     public async Task<EmailNotificationResult> SendAsync(
         string? toEmail,
         string subject,
         string html,
         IReadOnlyList<EmailAttachment>? attachments,
+        string? textBody,
         CancellationToken ct)
     {
         var useEmailSection = _emailOptions.Enabled;
         var useResendLegacy = !useEmailSection &&
                               _resendOptions.Enabled &&
                               !string.IsNullOrWhiteSpace(_resendOptions.ApiKey);
+        var activeProvider = ResolveActiveProviderName();
+        var activeFromEmail = ResolveActiveFromEmail();
 
         if (!useEmailSection && !useResendLegacy)
         {
@@ -156,7 +306,9 @@ public sealed class TransactionalEmailService
                 Sent: false,
                 MessageId: null,
                 SkippedReason: "Email service not enabled or configured",
-                Error: null);
+                Error: null,
+                Provider: activeProvider,
+                FromEmail: activeFromEmail);
         }
 
         var provider = string.IsNullOrWhiteSpace(_emailOptions.Provider)
@@ -172,7 +324,9 @@ public sealed class TransactionalEmailService
                 Sent: false,
                 MessageId: null,
                 SkippedReason: $"Unsupported email provider '{_emailOptions.Provider}'",
-                Error: null);
+                Error: null,
+                Provider: provider,
+                FromEmail: activeFromEmail);
         }
 
         var trimmedTo = toEmail?.Trim();
@@ -183,15 +337,17 @@ public sealed class TransactionalEmailService
                 Sent: false,
                 MessageId: null,
                 SkippedReason: "No valid recipient email",
-                Error: null);
+                Error: null,
+                Provider: activeProvider,
+                FromEmail: activeFromEmail);
         }
 
-        var effectiveSubject = useEmailSection && !string.IsNullOrWhiteSpace(_emailOptions.SubjectPrefix)
-            ? $"{_emailOptions.SubjectPrefix}{subject}"
-            : subject;
+        var effectiveSubject = FormatEffectiveSubject(subject);
 
         IReadOnlyList<string> effectiveRecipients = [trimmedTo];
+        var isRedirected = false;
         var effectiveHtml = html;
+        var effectiveText = textBody;
 
         if (useEmailSection && !string.IsNullOrWhiteSpace(_emailOptions.RedirectAllTo))
         {
@@ -202,16 +358,24 @@ public sealed class TransactionalEmailService
                     Sent: false,
                     MessageId: null,
                     SkippedReason: "Invalid Email RedirectAllTo configuration",
-                    Error: null);
+                    Error: null,
+                    Provider: activeProvider,
+                    FromEmail: activeFromEmail);
             }
 
             effectiveRecipients = redirectTargets;
+            isRedirected = effectiveRecipients.Count != 1 ||
+                           !string.Equals(effectiveRecipients[0], trimmedTo, StringComparison.OrdinalIgnoreCase);
             effectiveHtml = $"<p><em>[Redirected from intended recipient: {WebUtility.HtmlEncode(trimmedTo)}]</em></p>{html}";
+            if (!string.IsNullOrWhiteSpace(effectiveText))
+            {
+                effectiveText = $"[Redirected from intended recipient: {trimmedTo}]\n\n{effectiveText}";
+            }
         }
 
         if (useEmailSection && string.Equals(provider, "Smtp", StringComparison.OrdinalIgnoreCase))
         {
-            return await SendViaSmtpAsync(effectiveRecipients, effectiveSubject, effectiveHtml, attachments, ct);
+            return await SendViaSmtpAsync(effectiveRecipients, effectiveSubject, effectiveHtml, effectiveText, attachments, isRedirected, ct);
         }
 
         return await SendViaResendAsync(
@@ -222,16 +386,20 @@ public sealed class TransactionalEmailService
             fromEmailOverride: useEmailSection ? _emailOptions.FromEmail : null,
             fromNameOverride: useEmailSection ? _emailOptions.FromName : null,
             timeoutOverride: useEmailSection ? _emailOptions.TimeoutSeconds : null,
-            ct);
+            isRedirected: isRedirected,
+            ct: ct);
     }
 
     private async Task<EmailNotificationResult> SendViaSmtpAsync(
         IReadOnlyList<string> toEmails,
         string subject,
         string html,
+        string? textBody,
         IReadOnlyList<EmailAttachment>? attachments,
+        bool isRedirected,
         CancellationToken ct)
     {
+        var effectiveRecipientsCsv = string.Join(", ", toEmails);
         var smtp = _emailOptions.Smtp;
         if (string.IsNullOrWhiteSpace(smtp.Host))
         {
@@ -240,7 +408,11 @@ public sealed class TransactionalEmailService
                 Sent: false,
                 MessageId: null,
                 SkippedReason: "SMTP host not configured",
-                Error: null);
+                Error: null,
+                Provider: "Smtp",
+                FromEmail: ResolveActiveFromEmail(),
+                EffectiveRecipient: effectiveRecipientsCsv,
+                IsRedirected: isRedirected);
         }
 
         var fromEmail = _emailOptions.FromEmail?.Trim();
@@ -251,7 +423,11 @@ public sealed class TransactionalEmailService
                 Sent: false,
                 MessageId: null,
                 SkippedReason: "Invalid Email FromEmail configuration",
-                Error: null);
+                Error: null,
+                Provider: "Smtp",
+                FromEmail: fromEmail,
+                EffectiveRecipient: effectiveRecipientsCsv,
+                IsRedirected: isRedirected);
         }
 
         var fromName = string.IsNullOrWhiteSpace(_emailOptions.FromName)
@@ -282,6 +458,11 @@ public sealed class TransactionalEmailService
         {
             HtmlBody = html
         };
+
+        if (!string.IsNullOrWhiteSpace(textBody))
+        {
+            bodyBuilder.TextBody = textBody;
+        }
 
         if (attachments is { Count: > 0 })
         {
@@ -325,7 +506,11 @@ public sealed class TransactionalEmailService
                 Sent: true,
                 MessageId: message.MessageId,
                 SkippedReason: null,
-                Error: null);
+                Error: null,
+                Provider: "Smtp",
+                FromEmail: fromEmail,
+                EffectiveRecipient: effectiveRecipientsCsv,
+                IsRedirected: isRedirected);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
@@ -343,7 +528,11 @@ public sealed class TransactionalEmailService
                 Sent: false,
                 MessageId: null,
                 SkippedReason: null,
-                Error: error);
+                Error: error,
+                Provider: "Smtp",
+                FromEmail: fromEmail,
+                EffectiveRecipient: effectiveRecipientsCsv,
+                IsRedirected: isRedirected);
         }
     }
 
@@ -355,8 +544,10 @@ public sealed class TransactionalEmailService
         string? fromEmailOverride,
         string? fromNameOverride,
         int? timeoutOverride,
+        bool isRedirected,
         CancellationToken ct)
     {
+        var effectiveRecipientsCsv = string.Join(", ", toEmails);
         if (string.IsNullOrWhiteSpace(_resendOptions.ApiKey))
         {
             return new EmailNotificationResult(
@@ -364,7 +555,11 @@ public sealed class TransactionalEmailService
                 Sent: false,
                 MessageId: null,
                 SkippedReason: "Resend API key not configured",
-                Error: null);
+                Error: null,
+                Provider: "Resend",
+                FromEmail: fromEmailOverride ?? _resendOptions.FromEmail,
+                EffectiveRecipient: effectiveRecipientsCsv,
+                IsRedirected: isRedirected);
         }
 
         var rawFromEmail = !string.IsNullOrWhiteSpace(fromEmailOverride)
@@ -378,7 +573,11 @@ public sealed class TransactionalEmailService
                 Sent: false,
                 MessageId: null,
                 SkippedReason: "Invalid Resend FromEmail configuration",
-                Error: null);
+                Error: null,
+                Provider: "Resend",
+                FromEmail: rawFromEmail,
+                EffectiveRecipient: effectiveRecipientsCsv,
+                IsRedirected: isRedirected);
         }
 
         var rawFromName = !string.IsNullOrWhiteSpace(fromNameOverride)
@@ -433,7 +632,11 @@ public sealed class TransactionalEmailService
                     Sent: true,
                     MessageId: parsed?.Id,
                     SkippedReason: null,
-                    Error: null);
+                    Error: null,
+                    Provider: "Resend",
+                    FromEmail: rawFromEmail,
+                    EffectiveRecipient: effectiveRecipientsCsv,
+                    IsRedirected: isRedirected);
             }
 
             var errBody = await resp.Content.ReadAsStringAsync(linkedCts.Token);
@@ -449,7 +652,11 @@ public sealed class TransactionalEmailService
                 Sent: false,
                 MessageId: null,
                 SkippedReason: null,
-                Error: $"HTTP {(int)resp.StatusCode}");
+                Error: $"HTTP {(int)resp.StatusCode}",
+                Provider: "Resend",
+                FromEmail: rawFromEmail,
+                EffectiveRecipient: effectiveRecipientsCsv,
+                IsRedirected: isRedirected);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
@@ -459,9 +666,30 @@ public sealed class TransactionalEmailService
                 Sent: false,
                 MessageId: null,
                 SkippedReason: null,
-                Error: ex.GetType().Name);
+                Error: ex.GetType().Name,
+                Provider: "Resend",
+                FromEmail: rawFromEmail,
+                EffectiveRecipient: effectiveRecipientsCsv,
+                IsRedirected: isRedirected);
         }
     }
+
+    private static string BuildPlainTextParagraphsHtml(string plainText)
+    {
+        var normalized = (plainText ?? string.Empty).Replace("\r\n", "\n").Replace("\r", "\n").Trim();
+        if (string.IsNullOrEmpty(normalized))
+        {
+            return string.Empty;
+        }
+
+        var paragraphs = normalized.Split(["\n\n"], StringSplitOptions.RemoveEmptyEntries);
+        return string.Join(
+            Environment.NewLine,
+            paragraphs.Select(p => $"<p style=\"margin:0 0 12px;\">{FormatInlineLineBreaksHtml(p.Trim())}</p>"));
+    }
+
+    private static string FormatInlineLineBreaksHtml(string text) =>
+        WebUtility.HtmlEncode(text).Replace("\r\n", "\n").Replace("\r", "\n").Replace("\n", "<br/>");
 
     private static bool TryParseEmailList(string raw, out List<string> addresses)
     {

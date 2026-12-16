@@ -22,7 +22,12 @@ public sealed record ContractEmailTriggerResult(
     string? MessageId,
     string? ContractLink,
     string? SkippedReason,
-    string? Error)
+    string? Error,
+    long? LogId = null,
+    string? EffectiveRecipient = null,
+    bool IsRedirected = false,
+    string? AttachmentName = null,
+    string? Provider = null)
 {
     public string HeaderValue => Sent ? "sent" : Attempted ? "failed" : "skipped";
 }
@@ -55,6 +60,7 @@ public sealed class JobOrderWorkflowService
     private readonly SqlConnectionFactory _db;
     private readonly JobOrderContractPdfService _pdfService;
     private readonly TransactionalEmailService _emailService;
+    private readonly EmailLogWriter _emailLogWriter;
     private readonly WatermarkSnapshotCache _snapshotCache;
     private readonly IOutputCacheStore _outputCacheStore;
     private readonly AuditWriter _auditWriter;
@@ -64,6 +70,7 @@ public sealed class JobOrderWorkflowService
         SqlConnectionFactory db,
         JobOrderContractPdfService pdfService,
         TransactionalEmailService emailService,
+        EmailLogWriter emailLogWriter,
         WatermarkSnapshotCache snapshotCache,
         IOutputCacheStore outputCacheStore,
         AuditWriter auditWriter,
@@ -72,6 +79,7 @@ public sealed class JobOrderWorkflowService
         _db = db;
         _pdfService = pdfService;
         _emailService = emailService;
+        _emailLogWriter = emailLogWriter;
         _snapshotCache = snapshotCache;
         _outputCacheStore = outputCacheStore;
         _auditWriter = auditWriter;
@@ -113,7 +121,12 @@ public sealed class JobOrderWorkflowService
         bool force,
         ResolvedAuditActor actor,
         string source,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? recipientEmailOverride = null,
+        string? customNote = null,
+        string? accountNumberFallback = null,
+        string? clientIp = null,
+        string? triggerMode = null)
     {
         var gate = _joLocks.GetOrAdd(jobOrderId, static _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(ct);
@@ -145,7 +158,7 @@ public sealed class JobOrderWorkflowService
             {
                 return new ContractEmailTriggerResult(
                     Found: true, Attempted: false, Sent: false, AlreadySent: true,
-                    RecipientEmail: FirstNonEmpty(jo.ApplicantEmailAddress, jo.EmailAddress),
+                    RecipientEmail: FirstNonEmpty(jo.ApplicantEmailAddress, IsInternalSwitchFiberEmail(jo.EmailAddress) ? null : jo.EmailAddress),
                     MessageId: null,
                     ContractLink: jo.ContractLink,
                     SkippedReason: "Contract email already sent.",
@@ -153,22 +166,80 @@ public sealed class JobOrderWorkflowService
             }
 
             var context = await BuildContractContextAsync(conn, jo, ct);
-            var recipient = FirstNonEmpty(jo.ApplicantEmailAddress, jo.EmailAddress);
-            if (string.IsNullOrWhiteSpace(recipient))
-            {
-                return new ContractEmailTriggerResult(
-                    Found: true, Attempted: false, Sent: false, AlreadySent: false,
-                    RecipientEmail: null, MessageId: null, ContractLink: jo.ContractLink,
-                    SkippedReason: "No subscriber email address on Job Order.", Error: null);
-            }
+            var existingBilling = await FindExistingBillingAsync(
+                conn,
+                jo.Username,
+                FirstNonEmpty(jo.AccountNo, accountNumberFallback),
+                ct);
 
-            var pdfBytes = _pdfService.GeneratePdf(context.ContractData);
-            var fileName = JobOrderContractPdfService.BuildPdfFilename(context.ContractData);
+            var resolvedAccountNo = FirstNonEmpty(jo.AccountNo, accountNumberFallback, existingBilling?.AccountNo);
+            var fallbackJoEmail = IsInternalSwitchFiberEmail(jo.EmailAddress) ? null : jo.EmailAddress;
+            var recipient = FirstNonEmpty(
+                recipientEmailOverride,
+                jo.ApplicantEmailAddress,
+                context.AppEmail,
+                existingBilling?.EmailAddress,
+                fallbackJoEmail);
+
+            var effectiveTriggerMode = !string.IsNullOrWhiteSpace(triggerMode)
+                ? triggerMode.Trim().ToUpperInvariant()
+                : (string.Equals(source, "SYSTEM_JOB", StringComparison.OrdinalIgnoreCase)
+                    ? "AUTO"
+                    : (force ? "MANUAL" : "AUTO"));
+
             var subscriberName = JobOrderContractPdfService.BuildPrintedFullName(
                 context.ContractData.FirstName,
                 context.ContractData.MiddleName,
                 context.ContractData.LastName);
-            var accountOrRef = FirstNonEmpty(context.ContractData.AccountNo, context.ContractData.ApplicationId, $"JO-{jo.Id}");
+            var accountOrRef = FirstNonEmpty(resolvedAccountNo, context.ContractData.ApplicationId, $"JO-{jo.Id}");
+            var effectiveSubject = _emailService.FormatEffectiveSubject(
+                TransactionalEmailService.BuildContractSubject(accountOrRef));
+            var plainBody = TransactionalEmailService.BuildContractPlainText(
+                subscriberName,
+                accountOrRef,
+                context.PlanDisplay,
+                customNote);
+
+            if (string.IsNullOrWhiteSpace(recipient))
+            {
+                const string missingReason = "No subscriber email address on Job Order.";
+                var skippedLogId = await _emailLogWriter.TryInsertAsync(
+                    new EmailLogInsert(
+                        EntityType: "JOB_ORDER",
+                        EntityId: jo.Id.ToString(CultureInfo.InvariantCulture),
+                        AccountNumber: resolvedAccountNo,
+                        JobOrderId: jo.Id,
+                        Category: "CONTRACT",
+                        RecipientName: subscriberName,
+                        RecipientEmail: "(none)",
+                        EffectiveRecipient: null,
+                        IsRedirected: false,
+                        FromEmail: _emailService.ResolveActiveFromEmail(),
+                        Subject: effectiveSubject,
+                        BodyPreview: EmailLogWriter.BuildBodyPreview(plainBody),
+                        BodyText: plainBody,
+                        AttachmentName: null,
+                        Provider: _emailService.ResolveActiveProviderName(),
+                        ProviderMessageId: null,
+                        Status: "SKIPPED",
+                        ErrorMessage: missingReason,
+                        TriggerMode: effectiveTriggerMode,
+                        SentByEmail: actor.ActorEmail,
+                        SentByName: actor.ActorName,
+                        Source: source,
+                        ClientIp: clientIp),
+                    ct);
+
+                return new ContractEmailTriggerResult(
+                    Found: true, Attempted: false, Sent: false, AlreadySent: false,
+                    RecipientEmail: null, MessageId: null, ContractLink: jo.ContractLink,
+                    SkippedReason: missingReason, Error: null,
+                    LogId: skippedLogId,
+                    Provider: _emailService.ResolveActiveProviderName());
+            }
+
+            var pdfBytes = _pdfService.GeneratePdf(context.ContractData);
+            var fileName = JobOrderContractPdfService.BuildPdfFilename(context.ContractData);
 
             var sendResult = await _emailService.SendJobOrderContractAsync(
                 recipient,
@@ -177,7 +248,8 @@ public sealed class JobOrderWorkflowService
                 context.PlanDisplay,
                 pdfBytes,
                 fileName,
-                ct);
+                ct,
+                customNote);
 
             string? updatedLink = jo.ContractLink;
             if (sendResult.Sent)
@@ -199,23 +271,51 @@ public sealed class JobOrderWorkflowService
                         EntityName: "JobOrder",
                         RecordId: jo.Id.ToString(CultureInfo.InvariantCulture),
                         RecordKey: jo.ApplicationId,
-                        SecondaryKey: jo.AccountNo,
+                        SecondaryKey: resolvedAccountNo,
                         Action: "CONTRACT_EMAILED",
                         ChangedFields: "ContractLink",
                         ChangesJson: JsonSerializer.Serialize(new Dictionary<string, object?>
                         {
-                            ["ContractLink"] = new { old = jo.ContractLink, @new = updatedLink }
+                            ["ContractLink"] = new { old = jo.ContractLink, @new = updatedLink },
+                            ["RecipientEmail"] = new { old = (string?)null, @new = recipient }
                         }),
                         ActorId: actor.ActorId,
                         ActorEmail: actor.ActorEmail,
                         ActorName: actor.ActorName,
                         Source: source,
-                        IpAddress: null,
+                        IpAddress: clientIp,
                         UserAgent: null,
                         OccurredAtUtc: DateTime.UtcNow,
                         CaptureMethod: "API_V2"),
                     ct);
             }
+
+            var logId = await _emailLogWriter.TryInsertAsync(
+                new EmailLogInsert(
+                    EntityType: "JOB_ORDER",
+                    EntityId: jo.Id.ToString(CultureInfo.InvariantCulture),
+                    AccountNumber: resolvedAccountNo,
+                    JobOrderId: jo.Id,
+                    Category: "CONTRACT",
+                    RecipientName: subscriberName,
+                    RecipientEmail: recipient,
+                    EffectiveRecipient: sendResult.EffectiveRecipient,
+                    IsRedirected: sendResult.IsRedirected,
+                    FromEmail: sendResult.FromEmail ?? _emailService.ResolveActiveFromEmail(),
+                    Subject: effectiveSubject,
+                    BodyPreview: EmailLogWriter.BuildBodyPreview(plainBody),
+                    BodyText: plainBody,
+                    AttachmentName: fileName,
+                    Provider: sendResult.Provider ?? _emailService.ResolveActiveProviderName(),
+                    ProviderMessageId: sendResult.MessageId,
+                    Status: EmailLogWriter.MapStatus(sendResult),
+                    ErrorMessage: sendResult.Error ?? sendResult.SkippedReason,
+                    TriggerMode: effectiveTriggerMode,
+                    SentByEmail: actor.ActorEmail,
+                    SentByName: actor.ActorName,
+                    Source: source,
+                    ClientIp: clientIp),
+                ct);
 
             return new ContractEmailTriggerResult(
                 Found: true,
@@ -226,7 +326,12 @@ public sealed class JobOrderWorkflowService
                 MessageId: sendResult.MessageId,
                 ContractLink: updatedLink,
                 SkippedReason: sendResult.SkippedReason,
-                Error: sendResult.Error);
+                Error: sendResult.Error,
+                LogId: logId,
+                EffectiveRecipient: sendResult.EffectiveRecipient,
+                IsRedirected: sendResult.IsRedirected,
+                AttachmentName: fileName,
+                Provider: sendResult.Provider ?? _emailService.ResolveActiveProviderName());
         }
         finally
         {
@@ -551,7 +656,10 @@ public sealed class JobOrderWorkflowService
         var plans = await LoadPlansAsync(conn, ct);
         var plan = ResolvePlan(jo.PlanId, jo.ChoosePlan, plans);
         var middleName = FirstNonEmpty(appMiddleName, jo.MiddleInitial);
-        var email = FirstNonEmpty(jo.ApplicantEmailAddress, jo.EmailAddress, appEmail);
+        var email = FirstNonEmpty(
+            jo.ApplicantEmailAddress,
+            appEmail,
+            IsInternalSwitchFiberEmail(jo.EmailAddress) ? null : jo.EmailAddress);
         var signatureBytes = _pdfService.TryLoadSignatureBytes(jo.ClientSignature, jo.Id);
         var planDisplay = plan?.Name ?? FirstNonEmpty(jo.ChoosePlan, jo.PlanId);
 
@@ -577,7 +685,7 @@ public sealed class JobOrderWorkflowService
             EndTimeStamp: jo.EndTimeStamp,
             ClientSignatureBytes: signatureBytes);
 
-        return new ContractBuildContext(data, planDisplay);
+        return new ContractBuildContext(data, planDisplay, appEmail);
     }
 
     private static Task<JobOrderContractRow?> LoadJobOrderAsync(SqlConnection conn, int jobOrderId, CancellationToken ct)
@@ -628,7 +736,8 @@ public sealed class JobOrderWorkflowService
         const string sql = """
             SELECT TOP 1
                 ID AS Id,
-                CAST(ACCOUNTNO AS NVARCHAR(100)) AS AccountNo
+                CAST(ACCOUNTNO AS NVARCHAR(100)) AS AccountNo,
+                EMAIL_ADDRESS AS EmailAddress
             FROM dbo.BILLING_DETAILS
             WHERE (@HasUser = 1 AND USERNAME = @Username)
                OR (@HasAcct = 1 AND CAST(ACCOUNTNO AS NVARCHAR(100)) = @AccountNo)
@@ -714,6 +823,10 @@ public sealed class JobOrderWorkflowService
             await _outputCacheStore.EvictByTagAsync(RadiusUserEndpoints.RadiusUserCacheTag, ct);
         }
     }
+
+    public static bool IsInternalSwitchFiberEmail(string? email) =>
+        !string.IsNullOrWhiteSpace(email) &&
+        email.Trim().EndsWith("@switchfiber.ph", StringComparison.OrdinalIgnoreCase);
 
     public static bool IsContractEligibleStatus(string? status)
     {
@@ -885,9 +998,10 @@ public sealed class JobOrderWorkflowService
     {
         public int Id { get; set; }
         public string? AccountNo { get; set; }
+        public string? EmailAddress { get; set; }
     }
 
-    private sealed record ContractBuildContext(JobOrderContractData ContractData, string? PlanDisplay);
+    private sealed record ContractBuildContext(JobOrderContractData ContractData, string? PlanDisplay, string? AppEmail);
 
     private sealed class JobOrderContractRow
     {

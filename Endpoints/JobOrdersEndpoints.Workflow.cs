@@ -42,7 +42,16 @@ public static partial class JobOrdersEndpoints
         {
             var actor = await AuditRequestContext.ResolveActorAsync(ctx, fallbackActor: null, userCache, ct);
             var source = AuditRequestContext.ResolveSource(ctx);
-            var result = await workflowService.SendContractEmailAsync(id, force == true, actor, source, ct);
+            var clientIp = AuditRequestContext.ResolveClientIp(ctx);
+            var triggerMode = force == true ? "MANUAL" : "AUTO";
+            var result = await workflowService.SendContractEmailAsync(
+                id,
+                force == true,
+                actor,
+                source,
+                ct,
+                clientIp: clientIp,
+                triggerMode: triggerMode);
 
             ctx.Response.Headers["X-Email-Notification"] = result.HeaderValue;
 

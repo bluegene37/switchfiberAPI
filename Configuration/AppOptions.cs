@@ -81,6 +81,7 @@ public sealed class EmailOptions
     public string? ReplyToEmail { get; set; }
     public string? RedirectAllTo { get; set; }
     public string? SubjectPrefix { get; set; }
+    public bool RequireActiveActor { get; set; } = true;
     public int TimeoutSeconds { get; set; } = 30;
     public SmtpEmailOptions Smtp { get; set; } = new();
 }
