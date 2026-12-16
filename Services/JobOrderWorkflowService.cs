@@ -54,7 +54,7 @@ public sealed class JobOrderWorkflowService
     private readonly ConcurrentDictionary<int, SemaphoreSlim> _joLocks = new();
     private readonly SqlConnectionFactory _db;
     private readonly JobOrderContractPdfService _pdfService;
-    private readonly ResendEmailService _emailService;
+    private readonly TransactionalEmailService _emailService;
     private readonly WatermarkSnapshotCache _snapshotCache;
     private readonly IOutputCacheStore _outputCacheStore;
     private readonly AuditWriter _auditWriter;
@@ -63,7 +63,7 @@ public sealed class JobOrderWorkflowService
     public JobOrderWorkflowService(
         SqlConnectionFactory db,
         JobOrderContractPdfService pdfService,
-        ResendEmailService emailService,
+        TransactionalEmailService emailService,
         WatermarkSnapshotCache snapshotCache,
         IOutputCacheStore outputCacheStore,
         AuditWriter auditWriter,

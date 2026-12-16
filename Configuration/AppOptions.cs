@@ -70,6 +70,30 @@ public sealed class ImagesOptions
     }
 }
 
+public sealed class EmailOptions
+{
+    public const string SectionName = "Email";
+
+    public bool Enabled { get; set; }
+    public string Provider { get; set; } = "Smtp";
+    public string FromEmail { get; set; } = "contactus@switchfiber.ph";
+    public string FromName { get; set; } = "SwitchFiber Support";
+    public string? ReplyToEmail { get; set; }
+    public string? RedirectAllTo { get; set; }
+    public string? SubjectPrefix { get; set; }
+    public int TimeoutSeconds { get; set; } = 30;
+    public SmtpEmailOptions Smtp { get; set; } = new();
+}
+
+public sealed class SmtpEmailOptions
+{
+    public string Host { get; set; } = "smtp.gmail.com";
+    public int Port { get; set; } = 587;
+    public bool UseSsl { get; set; } = true;
+    public string Username { get; set; } = string.Empty;
+    public string Password { get; set; } = string.Empty;
+}
+
 public sealed class ResendOptions
 {
     public const string SectionName = "Resend";

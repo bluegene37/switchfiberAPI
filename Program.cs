@@ -24,6 +24,7 @@ builder.Services.Configure<CachingOptions>(builder.Configuration.GetSection(Cach
 builder.Services.Configure<CorsOptions>(builder.Configuration.GetSection(CorsOptions.SectionName));
 builder.Services.Configure<AuditOptions>(builder.Configuration.GetSection(AuditOptions.SectionName));
 builder.Services.Configure<ImagesOptions>(builder.Configuration.GetSection(ImagesOptions.SectionName));
+builder.Services.Configure<EmailOptions>(builder.Configuration.GetSection(EmailOptions.SectionName));
 builder.Services.Configure<ResendOptions>(builder.Configuration.GetSection(ResendOptions.SectionName));
 builder.Services.Configure<FormOptions>(options =>
 {
@@ -35,7 +36,8 @@ builder.Services.AddSingleton<WatermarkSnapshotCache>();
 builder.Services.AddSingleton<AuditUserCache>();
 builder.Services.AddSingleton<AuditWriter>();
 builder.Services.AddSingleton<ServiceOrderImageStorage>();
-builder.Services.AddHttpClient<ResendEmailService>();
+builder.Services.AddHttpClient("Resend");
+builder.Services.AddSingleton<TransactionalEmailService>();
 builder.Services.AddSingleton<JobOrderContractPdfService>();
 builder.Services.AddSingleton<JobOrderWorkflowService>();
 builder.Services.AddSingleton<CdcAuditCollectorService>();
