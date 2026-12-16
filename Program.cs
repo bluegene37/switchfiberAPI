@@ -26,6 +26,7 @@ builder.Services.Configure<AuditOptions>(builder.Configuration.GetSection(AuditO
 builder.Services.Configure<ImagesOptions>(builder.Configuration.GetSection(ImagesOptions.SectionName));
 builder.Services.Configure<EmailOptions>(builder.Configuration.GetSection(EmailOptions.SectionName));
 builder.Services.Configure<ResendOptions>(builder.Configuration.GetSection(ResendOptions.SectionName));
+builder.Services.Configure<SmsOptions>(builder.Configuration.GetSection(SmsOptions.SectionName));
 builder.Services.Configure<FormOptions>(options =>
 {
     options.MultipartBodyLengthLimit = 30L * 1024L * 1024L;
@@ -37,7 +38,10 @@ builder.Services.AddSingleton<AuditUserCache>();
 builder.Services.AddSingleton<AuditWriter>();
 builder.Services.AddSingleton<ServiceOrderImageStorage>();
 builder.Services.AddHttpClient("Resend");
+builder.Services.AddHttpClient("Semaphore");
+builder.Services.AddHttpClient("M360");
 builder.Services.AddSingleton<TransactionalEmailService>();
+builder.Services.AddSingleton<SmsService>();
 builder.Services.AddSingleton<JobOrderContractPdfService>();
 builder.Services.AddSingleton<JobOrderWorkflowService>();
 builder.Services.AddSingleton<CdcAuditCollectorService>();
@@ -116,6 +120,9 @@ builder.Services.AddOutputCache(options =>
     options.AddPolicy("RadiusUserItem", new ReadOutputCachePolicy(
         TimeSpan.FromSeconds(cachingOptions.SingleItemTtlSeconds),
         tag: RadiusUserEndpoints.RadiusUserCacheTag));
+    options.AddPolicy("SmsTemplatesList", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(cachingOptions.PagedTtlSeconds),
+        tag: SmsEndpoints.SmsTemplatesCacheTag));
 });
 
 var corsOptions = builder.Configuration.GetSection(CorsOptions.SectionName).Get<CorsOptions>() ?? new CorsOptions();
@@ -129,7 +136,7 @@ builder.Services.AddCors(options =>
                   .AllowCredentials()
                   .AllowAnyHeader()
                   .WithMethods("GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE")
-                  .WithExposedHeaders("Content-Disposition", "Content-Length", "Content-Type", "ETag", "Location", "X-Total-Count", "X-ReadApi-Source", "X-Elapsed-Ms", "X-Api-Version", "X-Cache-Status", "X-Email-Notification")
+                  .WithExposedHeaders("Content-Disposition", "Content-Length", "Content-Type", "ETag", "Location", "X-Total-Count", "X-ReadApi-Source", "X-Elapsed-Ms", "X-Api-Version", "X-Cache-Status", "X-Email-Notification", "X-Sms-Notification")
                   .SetPreflightMaxAge(TimeSpan.FromMinutes(10));
         }
     });
@@ -291,5 +298,6 @@ app.MapAuditLogsEndpoints();
 app.MapTeamsEndpoints();
 app.MapAssignmentsEndpoints();
 app.MapWorkClocksEndpoints();
+app.MapSmsEndpoints();
 
 app.Run();
