@@ -1,5 +1,13 @@
 namespace SwitchReadApi.Configuration;
 
+public sealed class SecurityOptions
+{
+    public const string SectionName = "Security";
+
+    public string ConfigEncryptionKey { get; set; } = string.Empty;
+    public int SettingsSessionMinutes { get; set; } = 20;
+}
+
 public sealed class CachingOptions
 {
     public const string SectionName = "Caching";

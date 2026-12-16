@@ -856,24 +856,6 @@ public static partial class SmsEndpoints
                 }
 
                 var results = new List<SendSmsRecipientResult>(recipientTargets.Count);
-                const string insertLogSql = """
-                    INSERT INTO dbo.SmsLogs (
-                        EntityType, EntityId, AccountNumber, RecipientName, RecipientNumber,
-                        EffectiveRecipient, TemplateCode, MessageBody, Encoding, CharacterCount,
-                        SegmentCount, Provider, SenderName, ProviderMessageId, Status,
-                        ErrorMessage, ProviderResponseJson, SentByEmail, SentByName, [Source],
-                        ClientIp, SentAtUtc
-                    )
-                    OUTPUT INSERTED.Id
-                    VALUES (
-                        @EntityType, @EntityId, @AccountNumber, @RecipientName, @RecipientNumber,
-                        @EffectiveRecipient, @TemplateCode, @MessageBody, @Encoding, @CharacterCount,
-                        @SegmentCount, @Provider, @SenderName, @ProviderMessageId, @Status,
-                        @ErrorMessage, @ProviderResponseJson, @SentByEmail, @SentByName, @Source,
-                        @ClientIp, SYSUTCDATETIME()
-                    );
-                    """;
-
                 foreach (var (original09, effective09) in recipientTargets)
                 {
                     var sendRes = await smsService.SendSingleAsync(effective09, finalMessage, ct);
@@ -884,31 +866,24 @@ public static partial class SmsEndpoints
                         warning = string.IsNullOrWhiteSpace(warning) ? redirectNotice : $"{warning} {redirectNotice}";
                     }
 
-                    var lp = new DynamicParameters();
-                    lp.Add("EntityType", entityType, DbType.AnsiString, size: 30);
-                    lp.Add("EntityId", entityId, DbType.String, size: 64);
-                    lp.Add("AccountNumber", accountNumber, DbType.String, size: 64);
-                    lp.Add("RecipientName", recipientName, DbType.String, size: 200);
-                    lp.Add("RecipientNumber", original09, DbType.AnsiString, size: 20);
-                    lp.Add("EffectiveRecipient", effective09, DbType.AnsiString, size: 20);
-                    lp.Add("TemplateCode", templateCode, DbType.String, size: 64);
-                    lp.Add("MessageBody", SmsTextHelper.Truncate(finalMessage, 1600) ?? finalMessage, DbType.String, size: 1600);
-                    lp.Add("Encoding", segments.Encoding, DbType.AnsiString, size: 16);
-                    lp.Add("CharacterCount", segments.CharacterCount, DbType.Int32);
-                    lp.Add("SegmentCount", Math.Max(1, segments.SegmentCount), DbType.Int32);
-                    lp.Add("Provider", sendRes.Provider, DbType.AnsiString, size: 30);
-                    lp.Add("SenderName", SmsTextHelper.Truncate(sendRes.SenderName, 32), DbType.String, size: 32);
-                    lp.Add("ProviderMessageId", SmsTextHelper.Truncate(sendRes.ProviderMessageId, 120), DbType.String, size: 120);
-                    lp.Add("Status", sendRes.Status, DbType.AnsiString, size: 30);
-                    lp.Add("ErrorMessage", SmsTextHelper.Truncate(sendRes.Error, 500), DbType.String, size: 500);
-                    lp.Add("ProviderResponseJson", SmsTextHelper.Truncate(sendRes.RawResponseJson, 2000), DbType.String, size: 2000);
-                    lp.Add("SentByEmail", sentByEmail, DbType.String, size: 150);
-                    lp.Add("SentByName", sentByName, DbType.String, size: 150);
-                    lp.Add("Source", source, DbType.AnsiString, size: 40);
-                    lp.Add("ClientIp", clientIp, DbType.AnsiString, size: 45);
-
-                    var logId = await conn.QuerySingleAsync<long>(
-                        new CommandDefinition(insertLogSql, lp, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));
+                    var logId = await InsertSmsLogAsync(
+                        conn,
+                        db.CommandTimeoutSeconds,
+                        entityType,
+                        entityId,
+                        accountNumber,
+                        recipientName,
+                        original09,
+                        effective09,
+                        templateCode,
+                        finalMessage,
+                        segments,
+                        sendRes,
+                        sentByEmail,
+                        sentByName,
+                        source,
+                        clientIp,
+                        ct);
 
                     results.Add(new SendSmsRecipientResult(
                         LogId: logId,
@@ -1347,6 +1322,70 @@ public static partial class SmsEndpoints
             ["IsDefault"] = dto.IsDefault,
             ["SortOrder"] = dto.SortOrder
         };
+
+    internal static async Task<long?> InsertSmsLogAsync(
+        SqlConnection conn,
+        int commandTimeoutSeconds,
+        string entityType,
+        string? entityId,
+        string? accountNumber,
+        string? recipientName,
+        string recipient09,
+        string effective09,
+        string? templateCode,
+        string finalMessage,
+        SmsSegmentAnalysis segments,
+        SmsProviderSendResult sendRes,
+        string? sentByEmail,
+        string? sentByName,
+        string source,
+        string? clientIp,
+        CancellationToken ct)
+    {
+        const string insertLogSql = """
+            INSERT INTO dbo.SmsLogs (
+                EntityType, EntityId, AccountNumber, RecipientName, RecipientNumber,
+                EffectiveRecipient, TemplateCode, MessageBody, Encoding, CharacterCount,
+                SegmentCount, Provider, SenderName, ProviderMessageId, Status,
+                ErrorMessage, ProviderResponseJson, SentByEmail, SentByName, [Source],
+                ClientIp, SentAtUtc
+            )
+            OUTPUT INSERTED.Id
+            VALUES (
+                @EntityType, @EntityId, @AccountNumber, @RecipientName, @RecipientNumber,
+                @EffectiveRecipient, @TemplateCode, @MessageBody, @Encoding, @CharacterCount,
+                @SegmentCount, @Provider, @SenderName, @ProviderMessageId, @Status,
+                @ErrorMessage, @ProviderResponseJson, @SentByEmail, @SentByName, @Source,
+                @ClientIp, SYSUTCDATETIME()
+            );
+            """;
+
+        var lp = new DynamicParameters();
+        lp.Add("EntityType", entityType, DbType.AnsiString, size: 30);
+        lp.Add("EntityId", entityId, DbType.String, size: 64);
+        lp.Add("AccountNumber", accountNumber, DbType.String, size: 64);
+        lp.Add("RecipientName", recipientName, DbType.String, size: 200);
+        lp.Add("RecipientNumber", recipient09, DbType.AnsiString, size: 20);
+        lp.Add("EffectiveRecipient", effective09, DbType.AnsiString, size: 20);
+        lp.Add("TemplateCode", templateCode, DbType.String, size: 64);
+        lp.Add("MessageBody", SmsTextHelper.Truncate(finalMessage, 1600) ?? finalMessage, DbType.String, size: 1600);
+        lp.Add("Encoding", segments.Encoding, DbType.AnsiString, size: 16);
+        lp.Add("CharacterCount", segments.CharacterCount, DbType.Int32);
+        lp.Add("SegmentCount", Math.Max(1, segments.SegmentCount), DbType.Int32);
+        lp.Add("Provider", sendRes.Provider, DbType.AnsiString, size: 30);
+        lp.Add("SenderName", SmsTextHelper.Truncate(sendRes.SenderName, 32), DbType.String, size: 32);
+        lp.Add("ProviderMessageId", SmsTextHelper.Truncate(sendRes.ProviderMessageId, 120), DbType.String, size: 120);
+        lp.Add("Status", sendRes.Status, DbType.AnsiString, size: 30);
+        lp.Add("ErrorMessage", SmsTextHelper.Truncate(sendRes.Error, 500), DbType.String, size: 500);
+        lp.Add("ProviderResponseJson", SmsTextHelper.Truncate(sendRes.RawResponseJson, 2000), DbType.String, size: 2000);
+        lp.Add("SentByEmail", sentByEmail, DbType.String, size: 150);
+        lp.Add("SentByName", sentByName, DbType.String, size: 150);
+        lp.Add("Source", source, DbType.AnsiString, size: 40);
+        lp.Add("ClientIp", clientIp, DbType.AnsiString, size: 45);
+
+        return await conn.QuerySingleAsync<long>(
+            new CommandDefinition(insertLogSql, lp, commandTimeout: commandTimeoutSeconds, cancellationToken: ct));
+    }
 
     private static IResult SchemaNotReadyProblem() => Results.Problem(
         statusCode: StatusCodes.Status503ServiceUnavailable,

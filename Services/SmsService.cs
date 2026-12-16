@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Net.Http.Json;
 using System.Text.Json;
-using Microsoft.Extensions.Options;
 using SwitchReadApi.Common;
 using SwitchReadApi.Configuration;
 using SwitchReadApi.Models;
@@ -22,28 +21,42 @@ public sealed record SmsProviderSendResult(
 public sealed class SmsService
 {
     private readonly IHttpClientFactory _httpClientFactory;
-    private readonly SmsOptions _options;
+    private readonly IntegrationConfigStore _configStore;
     private readonly ILogger<SmsService> _logger;
     private readonly SemaphoreSlim _balanceGate = new(1, 1);
+    private readonly object _balanceCacheLock = new();
 
     private SmsBalanceDto? _cachedBalance;
     private DateTimeOffset _balanceExpiresAt = DateTimeOffset.MinValue;
 
     public SmsService(
         IHttpClientFactory httpClientFactory,
-        IOptions<SmsOptions> options,
+        IntegrationConfigStore configStore,
         ILogger<SmsService> logger)
     {
         _httpClientFactory = httpClientFactory;
-        _options = options.Value;
+        _configStore = configStore;
         _logger = logger;
     }
 
-    public SmsOptions Options => _options;
+    private SmsOptions _options => _configStore.GetEffectiveSnapshot().Sms;
 
-    public string ResolveProviderName()
+    public SmsOptions Options => _configStore.GetEffectiveSnapshot().Sms;
+
+    public void InvalidateBalanceCache()
     {
-        var raw = (_options.Provider ?? string.Empty).Trim();
+        lock (_balanceCacheLock)
+        {
+            _cachedBalance = null;
+            _balanceExpiresAt = DateTimeOffset.MinValue;
+        }
+    }
+
+    public string ResolveProviderName() => ResolveProviderName(_options);
+
+    public static string ResolveProviderName(SmsOptions opts)
+    {
+        var raw = (opts.Provider ?? string.Empty).Trim();
         if (string.IsNullOrEmpty(raw))
         {
             return "DryRun";
@@ -67,41 +80,47 @@ public sealed class SmsService
         return raw;
     }
 
-    public string ResolveSenderName(string provider)
+    public string ResolveSenderName(string provider) => ResolveSenderName(provider, _options);
+
+    public static string ResolveSenderName(string provider, SmsOptions opts)
     {
         if (string.Equals(provider, "Semaphore", StringComparison.OrdinalIgnoreCase) &&
-            !string.IsNullOrWhiteSpace(_options.Semaphore.SenderName))
+            !string.IsNullOrWhiteSpace(opts.Semaphore.SenderName))
         {
-            return _options.Semaphore.SenderName.Trim();
+            return opts.Semaphore.SenderName.Trim();
         }
 
         if (string.Equals(provider, "M360", StringComparison.OrdinalIgnoreCase) &&
-            !string.IsNullOrWhiteSpace(_options.M360.ShortcodeMask))
+            !string.IsNullOrWhiteSpace(opts.M360.ShortcodeMask))
         {
-            return _options.M360.ShortcodeMask.Trim();
+            return opts.M360.ShortcodeMask.Trim();
         }
 
-        return string.IsNullOrWhiteSpace(_options.SenderName)
+        return string.IsNullOrWhiteSpace(opts.SenderName)
             ? string.Empty
-            : _options.SenderName.Trim();
+            : opts.SenderName.Trim();
     }
 
-    public bool IsEffectiveDryRun(string? provider = null)
+    public bool IsEffectiveDryRun(string? provider = null) =>
+        IsEffectiveDryRun(_options, provider);
+
+    public static bool IsEffectiveDryRun(SmsOptions opts, string? provider = null)
     {
-        var activeProvider = provider ?? ResolveProviderName();
-        return _options.DryRun || string.Equals(activeProvider, "DryRun", StringComparison.OrdinalIgnoreCase);
+        var activeProvider = provider ?? ResolveProviderName(opts);
+        return opts.DryRun || string.Equals(activeProvider, "DryRun", StringComparison.OrdinalIgnoreCase);
     }
 
     public bool TryResolveEffectiveRecipient(string normalizedRecipient09, out string effective09, out string? error)
     {
-        if (string.IsNullOrWhiteSpace(_options.RedirectAllTo))
+        var opts = _options;
+        if (string.IsNullOrWhiteSpace(opts.RedirectAllTo))
         {
             effective09 = normalizedRecipient09;
             error = null;
             return true;
         }
 
-        var firstCandidate = _options.RedirectAllTo
+        var firstCandidate = opts.RedirectAllTo
             .Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .FirstOrDefault();
 
@@ -116,24 +135,33 @@ public sealed class SmsService
         return true;
     }
 
-    public string BuildFinalMessage(string rawMessage)
+    public string BuildFinalMessage(string rawMessage) => BuildFinalMessage(_options, rawMessage);
+
+    public static string BuildFinalMessage(SmsOptions opts, string rawMessage)
     {
         var trimmed = rawMessage.Trim();
-        var prefix = _options.MessagePrefix;
+        var prefix = opts.MessagePrefix;
         return string.IsNullOrWhiteSpace(prefix)
             ? trimmed
             : string.Concat(prefix, trimmed);
     }
 
-    public async Task<SmsProviderSendResult> SendSingleAsync(
+    public Task<SmsProviderSendResult> SendSingleAsync(
+        string effectiveRecipient09,
+        string finalMessage,
+        CancellationToken ct) =>
+        SendSingleWithOptionsAsync(_options, effectiveRecipient09, finalMessage, ct);
+
+    public async Task<SmsProviderSendResult> SendSingleWithOptionsAsync(
+        SmsOptions opts,
         string effectiveRecipient09,
         string finalMessage,
         CancellationToken ct)
     {
-        var provider = ResolveProviderName();
-        var senderName = ResolveSenderName(provider);
+        var provider = ResolveProviderName(opts);
+        var senderName = ResolveSenderName(provider, opts);
 
-        if (!_options.Enabled)
+        if (!opts.Enabled)
         {
             return new SmsProviderSendResult(
                 Success: false,
@@ -147,7 +175,7 @@ public sealed class SmsService
                 Warning: null);
         }
 
-        if (IsEffectiveDryRun(provider))
+        if (IsEffectiveDryRun(opts, provider))
         {
             var dryId = $"dryrun-{Guid.NewGuid():N}";
             return new SmsProviderSendResult(
@@ -166,12 +194,12 @@ public sealed class SmsService
 
         if (string.Equals(provider, "Semaphore", StringComparison.OrdinalIgnoreCase))
         {
-            return await SendViaSemaphoreAsync(effectiveRecipient09, finalMessage, senderName, ct);
+            return await SendViaSemaphoreAsync(opts, effectiveRecipient09, finalMessage, senderName, ct);
         }
 
         if (string.Equals(provider, "M360", StringComparison.OrdinalIgnoreCase))
         {
-            return await SendViaM360Async(effectiveRecipient09, finalMessage, senderName, ct);
+            return await SendViaM360Async(opts, effectiveRecipient09, finalMessage, senderName, ct);
         }
 
         return new SmsProviderSendResult(
@@ -186,19 +214,167 @@ public sealed class SmsService
             Warning: null);
     }
 
+    public async Task<(SmsProviderSendResult Result, string EffectiveRecipient09, string FinalMessage, string? RedirectError)> SendTestWithProviderAsync(
+        string providerOverride,
+        string normalizedRecipient09,
+        CancellationToken ct)
+    {
+        var baseOpts = IntegrationConfigStore.CloneSmsOptions(_configStore.GetEffectiveSnapshot().Sms);
+        baseOpts.Enabled = true;
+        baseOpts.Provider = IntegrationConfigStore.NormalizeSmsProvider(providerOverride);
+        if (string.Equals(baseOpts.Provider, "DryRun", StringComparison.OrdinalIgnoreCase))
+        {
+            baseOpts.DryRun = true;
+        }
+
+        var effective09 = normalizedRecipient09;
+        if (!string.IsNullOrWhiteSpace(baseOpts.RedirectAllTo))
+        {
+            var firstCandidate = baseOpts.RedirectAllTo
+                .Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .FirstOrDefault();
+
+            if (!SmsTextHelper.TryNormalizePhilippineMobile(firstCandidate, out effective09))
+            {
+                return (
+                    new SmsProviderSendResult(false, false, baseOpts.Provider, ResolveSenderName(baseOpts.Provider, baseOpts), "FAILED", null, "Invalid Sms:RedirectAllTo configuration.", null, null),
+                    normalizedRecipient09,
+                    string.Empty,
+                    "Invalid Sms:RedirectAllTo configuration.");
+            }
+        }
+
+        // Must never start with "TEST" because Semaphore silently drops messages starting with "TEST".
+        var finalMessage = BuildFinalMessage(
+            baseOpts,
+            $"SwitchFiber verification SMS ({baseOpts.Provider}) sent from Settings at {DateTime.UtcNow:HH:mm:ss} UTC.");
+
+        var res = await SendSingleWithOptionsAsync(baseOpts, effective09, finalMessage, ct);
+        return (res, effective09, finalMessage, null);
+    }
+
+    public async Task<(string Status, string Message, object? Details)> TestConnectionAsync(
+        string provider,
+        SmsOptions smsOpts,
+        CancellationToken ct)
+    {
+        var normalized = IntegrationConfigStore.NormalizeSmsProvider(provider);
+        if (string.Equals(normalized, "DryRun", StringComparison.OrdinalIgnoreCase))
+        {
+            return ("WORKING", "Dry-Run mode is active; outbound SMS messages are logged locally without sending to a carrier.", new { dryRun = true });
+        }
+
+        var missing = IntegrationConfigStore.GetMissingFields("SMS", normalized, new EmailOptions(), new ResendOptions(), smsOpts);
+        if (missing.Count > 0)
+        {
+            return ("NOT_CONFIGURED", $"Missing required fields: {string.Join(", ", missing)}.", null);
+        }
+
+        if (string.Equals(normalized, "Semaphore", StringComparison.OrdinalIgnoreCase))
+        {
+            var rawBase = string.IsNullOrWhiteSpace(smsOpts.Semaphore.BaseUrl)
+                ? "https://api.semaphore.co/api/v4"
+                : smsOpts.Semaphore.BaseUrl.Trim();
+            if (!IntegrationUrlValidator.TryValidateHttpsBaseUrl(rawBase, out var normBase, out var urlErr) ||
+                !Uri.TryCreate(normBase, UriKind.Absolute, out var baseUri))
+            {
+                return ("FAILED", urlErr ?? "Invalid Semaphore Base URL.", null);
+            }
+
+            var (safe, safeErr) = await IntegrationUrlValidator.IsHostSafeAsync(baseUri.Host, ct);
+            if (!safe)
+            {
+                return ("FAILED", safeErr ?? "Semaphore host failed safety check.", null);
+            }
+
+            var apiKey = smsOpts.Semaphore.ApiKey.Trim();
+            var requestUrl = $"{normBase}/account?apikey={Uri.EscapeDataString(apiKey)}";
+            var timeoutSec = Math.Clamp(smsOpts.TimeoutSeconds, 5, 60);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            linkedCts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
+
+            try
+            {
+                var client = _httpClientFactory.CreateClient("Semaphore");
+                using var response = await client.GetAsync(requestUrl, linkedCts.Token);
+                var body = await response.Content.ReadAsStringAsync(linkedCts.Token);
+                if (!response.IsSuccessStatusCode)
+                {
+                    return ("FAILED", $"Semaphore account query returned HTTP {(int)response.StatusCode}.", null);
+                }
+
+                using var doc = JsonDocument.Parse(body);
+                var root = doc.RootElement;
+                var accountName = TryReadString(root, "account_name");
+                var status = TryReadString(root, "status");
+                var credits = TryReadDecimal(root, "credit_balance");
+                var creditText = credits.HasValue ? credits.Value.ToString("0.##", CultureInfo.InvariantCulture) : "N/A";
+                return (
+                    "WORKING",
+                    $"Semaphore account '{accountName ?? "Active"}' connected (status: {status ?? "Active"}, credits: {creditText}).",
+                    new { accountName, accountStatus = status, creditBalance = credits });
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                var safeMsg = IntegrationSecretProtector.SanitizeErrorText($"{ex.GetType().Name}: {ex.Message}", [apiKey]);
+                return ("FAILED", safeMsg, null);
+            }
+        }
+
+        if (string.Equals(normalized, "M360", StringComparison.OrdinalIgnoreCase))
+        {
+            var rawBase = string.IsNullOrWhiteSpace(smsOpts.M360.BaseUrl)
+                ? "https://api.m360.com.ph/v3/api"
+                : smsOpts.M360.BaseUrl.Trim();
+            if (!IntegrationUrlValidator.TryValidateHttpsBaseUrl(rawBase, out var normBase, out var urlErr) ||
+                !Uri.TryCreate(normBase, UriKind.Absolute, out var baseUri))
+            {
+                return ("FAILED", urlErr ?? "Invalid M360 Base URL.", null);
+            }
+
+            var (safe, safeErr) = await IntegrationUrlValidator.IsHostSafeAsync(baseUri.Host, ct);
+            if (!safe)
+            {
+                return ("FAILED", safeErr ?? "M360 host failed safety check.", null);
+            }
+
+            try
+            {
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                linkedCts.CancelAfter(TimeSpan.FromSeconds(10));
+                var http = _httpClientFactory.CreateClient("IntegrationHealth");
+                using var req = new HttpRequestMessage(HttpMethod.Head, baseUri);
+                using var resp = await http.SendAsync(req, linkedCts.Token);
+                var effectiveMask = ResolveSenderName("M360", smsOpts);
+                return (
+                    "WORKING",
+                    $"M360 credentials formatted and {baseUri.Host} endpoint reachable (HTTP {(int)resp.StatusCode}). Use 'Send Test SMS' to verify live delivery.",
+                    new { endpointHost = baseUri.Host, shortcodeMask = effectiveMask });
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                var safeMsg = IntegrationSecretProtector.SanitizeErrorText($"{ex.GetType().Name}: {ex.Message}", [smsOpts.M360.AppKey, smsOpts.M360.AppSecret]);
+                return ("FAILED", safeMsg, null);
+            }
+        }
+
+        return ("FAILED", $"Unsupported SMS provider '{provider}'.", null);
+    }
+
     public async Task<SmsBalanceDto> GetBalanceAsync(CancellationToken ct)
     {
-        var provider = ResolveProviderName();
-        if (!_options.Enabled || string.Equals(provider, "DryRun", StringComparison.OrdinalIgnoreCase))
+        var opts = _options;
+        var provider = ResolveProviderName(opts);
+        if (!opts.Enabled || string.Equals(provider, "DryRun", StringComparison.OrdinalIgnoreCase))
         {
             return new SmsBalanceDto(
                 Supported: false,
                 Provider: provider,
                 AccountName: null,
-                AccountStatus: _options.Enabled ? "DryRun" : "Disabled",
+                AccountStatus: opts.Enabled ? "DryRun" : "Disabled",
                 CreditBalance: null,
                 CachedAtUtc: DateTimeOffset.UtcNow,
-                Message: _options.Enabled
+                Message: opts.Enabled
                     ? "Running in Dry-Run provider mode; no live carrier credits are consumed."
                     : "SMS service is disabled.");
         }
@@ -215,7 +391,7 @@ public sealed class SmsService
                 Message: $"Live credit balance API lookup is not available for {provider}; check the provider portal.");
         }
 
-        if (string.IsNullOrWhiteSpace(_options.Semaphore.ApiKey))
+        if (string.IsNullOrWhiteSpace(opts.Semaphore.ApiKey))
         {
             return new SmsBalanceDto(
                 Supported: false,
@@ -228,23 +404,31 @@ public sealed class SmsService
         }
 
         var now = DateTimeOffset.UtcNow;
-        if (_cachedBalance is not null && now < _balanceExpiresAt)
+        lock (_balanceCacheLock)
         {
-            return _cachedBalance;
+            if (_cachedBalance is not null && now < _balanceExpiresAt)
+            {
+                return _cachedBalance;
+            }
         }
 
         await _balanceGate.WaitAsync(ct);
         try
         {
             now = DateTimeOffset.UtcNow;
-            if (_cachedBalance is not null && now < _balanceExpiresAt)
+            lock (_balanceCacheLock)
             {
-                return _cachedBalance;
+                if (_cachedBalance is not null && now < _balanceExpiresAt)
+                {
+                    return _cachedBalance;
+                }
             }
 
-            var baseUrl = NormalizeBaseUrl(_options.Semaphore.BaseUrl, "https://api.semaphore.co/api/v4");
-            var requestUrl = $"{baseUrl}/account?apikey={Uri.EscapeDataString(_options.Semaphore.ApiKey.Trim())}";
-            var timeoutSec = Math.Clamp(_options.TimeoutSeconds, 5, 60);
+            opts = _options;
+            var apiKey = opts.Semaphore.ApiKey.Trim();
+            var baseUrl = NormalizeBaseUrl(opts.Semaphore.BaseUrl, "https://api.semaphore.co/api/v4");
+            var requestUrl = $"{baseUrl}/account?apikey={Uri.EscapeDataString(apiKey)}";
+            var timeoutSec = Math.Clamp(opts.TimeoutSeconds, 5, 60);
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             linkedCts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
 
@@ -274,16 +458,16 @@ public sealed class SmsService
             if (!string.IsNullOrWhiteSpace(status) &&
                 !string.Equals(status, "Active", StringComparison.OrdinalIgnoreCase))
             {
-                balanceMessage = _options.DryRun
+                balanceMessage = opts.DryRun
                     ? $"Semaphore account status is '{status}' (Dry-Run active)."
                     : $"Semaphore account status is '{status}'.";
             }
-            else if (_options.DryRun)
+            else if (opts.DryRun)
             {
                 balanceMessage = "Dry-Run mode active (no credits will be deducted on send).";
             }
 
-            var ttl = Math.Clamp(_options.BalanceCacheSeconds, 30, 3600);
+            var ttl = Math.Clamp(opts.BalanceCacheSeconds, 30, 3600);
             var dto = new SmsBalanceDto(
                 Supported: true,
                 Provider: provider,
@@ -293,13 +477,17 @@ public sealed class SmsService
                 CachedAtUtc: now,
                 Message: balanceMessage);
 
-            _cachedBalance = dto;
-            _balanceExpiresAt = now.AddSeconds(ttl);
+            lock (_balanceCacheLock)
+            {
+                _cachedBalance = dto;
+                _balanceExpiresAt = now.AddSeconds(ttl);
+            }
             return dto;
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
-            _logger.LogWarning(ex, "Semaphore balance lookup failed.");
+            var safeMsg = IntegrationSecretProtector.SanitizeErrorText($"{ex.GetType().Name}: {ex.Message}", [opts.Semaphore.ApiKey]);
+            _logger.LogWarning("Semaphore balance lookup failed: {ErrorMessage}", safeMsg);
             return new SmsBalanceDto(
                 Supported: true,
                 Provider: provider,
@@ -307,7 +495,7 @@ public sealed class SmsService
                 AccountStatus: "Error",
                 CreditBalance: null,
                 CachedAtUtc: DateTimeOffset.UtcNow,
-                Message: SmsTextHelper.Truncate($"{ex.GetType().Name}: {ex.Message}", 250));
+                Message: SmsTextHelper.Truncate(safeMsg, 250));
         }
         finally
         {
@@ -352,12 +540,13 @@ public sealed class SmsService
     }
 
     private async Task<SmsProviderSendResult> SendViaSemaphoreAsync(
+        SmsOptions opts,
         string recipient09,
         string messageBody,
         string senderName,
         CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(_options.Semaphore.ApiKey))
+        if (string.IsNullOrWhiteSpace(opts.Semaphore.ApiKey))
         {
             return new SmsProviderSendResult(
                 Success: false,
@@ -385,13 +574,13 @@ public sealed class SmsService
                 Warning: null);
         }
 
-        var baseUrl = NormalizeBaseUrl(_options.Semaphore.BaseUrl, "https://api.semaphore.co/api/v4");
-        var path = _options.Semaphore.UsePriorityEndpoint ? "/priority" : "/messages";
+        var baseUrl = NormalizeBaseUrl(opts.Semaphore.BaseUrl, "https://api.semaphore.co/api/v4");
+        var path = opts.Semaphore.UsePriorityEndpoint ? "/priority" : "/messages";
         var url = $"{baseUrl}{path}";
 
         var formFields = new List<KeyValuePair<string, string>>
         {
-            new("apikey", _options.Semaphore.ApiKey.Trim()),
+            new("apikey", opts.Semaphore.ApiKey.Trim()),
             new("number", recipient09),
             new("message", messageBody)
         };
@@ -400,7 +589,7 @@ public sealed class SmsService
             formFields.Add(new("sendername", senderName));
         }
 
-        var timeoutSec = Math.Clamp(_options.TimeoutSeconds, 5, 60);
+        var timeoutSec = Math.Clamp(opts.TimeoutSeconds, 5, 60);
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         linkedCts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
 
@@ -463,7 +652,8 @@ public sealed class SmsService
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
-            _logger.LogWarning(ex, "Semaphore SMS send failed for {Recipient}.", recipient09);
+            var safeMsg = IntegrationSecretProtector.SanitizeErrorText($"{ex.GetType().Name}: {ex.Message}", [opts.Semaphore.ApiKey]);
+            _logger.LogWarning("Semaphore SMS send failed for {Recipient}: {ErrorMessage}", recipient09, safeMsg);
             return new SmsProviderSendResult(
                 Success: false,
                 IsDryRun: false,
@@ -471,20 +661,21 @@ public sealed class SmsService
                 SenderName: senderName,
                 Status: "FAILED",
                 ProviderMessageId: null,
-                Error: SmsTextHelper.Truncate($"{ex.GetType().Name}: {ex.Message}", 500),
+                Error: SmsTextHelper.Truncate(safeMsg, 500),
                 RawResponseJson: null,
                 Warning: null);
         }
     }
 
     private async Task<SmsProviderSendResult> SendViaM360Async(
+        SmsOptions opts,
         string recipient09,
         string messageBody,
         string senderName,
         CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(_options.M360.AppKey) ||
-            string.IsNullOrWhiteSpace(_options.M360.AppSecret))
+        if (string.IsNullOrWhiteSpace(opts.M360.AppKey) ||
+            string.IsNullOrWhiteSpace(opts.M360.AppSecret))
         {
             return new SmsProviderSendResult(
                 Success: false,
@@ -512,21 +703,21 @@ public sealed class SmsService
                 Warning: null);
         }
 
-        var baseUrl = NormalizeBaseUrl(_options.M360.BaseUrl, "https://api.m360.com.ph/v3/api");
+        var baseUrl = NormalizeBaseUrl(opts.M360.BaseUrl, "https://api.m360.com.ph/v3/api");
         var url = $"{baseUrl}/broadcast";
         var msisdn = SmsTextHelper.ToInternational63(recipient09);
 
         var payload = new
         {
-            app_key = _options.M360.AppKey.Trim(),
-            app_secret = _options.M360.AppSecret.Trim(),
+            app_key = opts.M360.AppKey.Trim(),
+            app_secret = opts.M360.AppSecret.Trim(),
             msisdn,
             content = messageBody,
             shortcode_mask = senderName,
-            is_intl = _options.M360.IsIntl
+            is_intl = opts.M360.IsIntl
         };
 
-        var timeoutSec = Math.Clamp(_options.TimeoutSeconds, 5, 60);
+        var timeoutSec = Math.Clamp(opts.TimeoutSeconds, 5, 60);
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         linkedCts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
 

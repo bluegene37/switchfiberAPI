@@ -2,12 +2,14 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using Azure;
 using Azure.Communication.Email;
 using MailKit.Net.Smtp;
 using MailKit.Security;
-using Microsoft.Extensions.Options;
 using MimeKit;
 using MimeKit.Utils;
 using SwitchReadApi.Configuration;
@@ -40,25 +42,26 @@ public sealed class TransactionalEmailService
     public const string AzureProviderName = "AzureEmail";
 
     private readonly IHttpClientFactory _httpClientFactory;
-    private readonly EmailOptions _emailOptions;
-    private readonly ResendOptions _resendOptions;
+    private readonly IntegrationConfigStore _configStore;
     private readonly ILogger<TransactionalEmailService> _logger;
     private readonly object _azureClientLock = new();
     private EmailClient? _azureEmailClient;
+    private string? _azureClientKeyHash;
 
     public TransactionalEmailService(
         IHttpClientFactory httpClientFactory,
-        IOptions<EmailOptions> emailOptions,
-        IOptions<ResendOptions> resendOptions,
+        IntegrationConfigStore configStore,
         ILogger<TransactionalEmailService> logger)
     {
         _httpClientFactory = httpClientFactory;
-        _emailOptions = emailOptions.Value;
-        _resendOptions = resendOptions.Value;
+        _configStore = configStore;
         _logger = logger;
     }
 
-    public EmailOptions Options => _emailOptions;
+    private EmailOptions _emailOptions => _configStore.GetEffectiveSnapshot().Email;
+    private ResendOptions _resendOptions => _configStore.GetEffectiveSnapshot().Resend;
+
+    public EmailOptions Options => _configStore.GetEffectiveSnapshot().Email;
 
     private static bool IsAzureEmailProvider(string? provider)
     {
@@ -407,7 +410,7 @@ public sealed class TransactionalEmailService
             bypassAllowlist: false,
             ct);
 
-    public async Task<EmailNotificationResult> SendToRecipientsAsync(
+    public Task<EmailNotificationResult> SendToRecipientsAsync(
         IReadOnlyList<string> toEmails,
         string subject,
         string html,
@@ -416,12 +419,261 @@ public sealed class TransactionalEmailService
         bool bypassAllowlist,
         CancellationToken ct)
     {
-        var useEmailSection = _emailOptions.Enabled;
+        var snapshot = _configStore.GetEffectiveSnapshot();
+        return SendCoreAsync(
+            snapshot.Email,
+            snapshot.Resend,
+            toEmails,
+            subject,
+            html,
+            attachments,
+            textBody,
+            bypassAllowlist,
+            ct);
+    }
+
+    public Task<EmailNotificationResult> SendTestWithProviderAsync(
+        string providerOverride,
+        string toEmail,
+        CancellationToken ct)
+    {
+        var snapshot = _configStore.GetEffectiveSnapshot();
+        var emailOpts = IntegrationConfigStore.CloneEmailOptions(snapshot.Email);
+        var resendOpts = IntegrationConfigStore.CloneResendOptions(snapshot.Resend);
+        emailOpts.Enabled = true;
+        emailOpts.Provider = IntegrationConfigStore.NormalizeEmailProvider(providerOverride);
+
+        var envLabel = WebUtility.HtmlEncode(_configStore.EnvironmentName);
+        var provLabel = WebUtility.HtmlEncode(emailOpts.Provider);
+        var timestamp = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture);
+
+        var subject = $"SwitchFiber Email Test ({emailOpts.Provider})";
+        var html = $"""
+            <p>Hello,</p>
+            <p>This is an administrative verification email from <strong>SwitchFiber Settings</strong>.</p>
+            <ul>
+              <li><strong>Environment:</strong> {envLabel}</li>
+              <li><strong>Provider:</strong> {provLabel}</li>
+              <li><strong>Sent At:</strong> {timestamp}</li>
+            </ul>
+            <p>If you received this message, your email provider configuration is working end to end.</p>
+            """;
+        var plain = $"""
+            Hello,
+
+            This is an administrative verification email from SwitchFiber Settings.
+            - Environment: {_configStore.EnvironmentName}
+            - Provider: {emailOpts.Provider}
+            - Sent At: {timestamp}
+
+            If you received this message, your email provider configuration is working end to end.
+            """;
+
+        return SendCoreAsync(
+            emailOpts,
+            resendOpts,
+            [toEmail],
+            subject,
+            html,
+            attachments: null,
+            plain,
+            bypassAllowlist: emailOpts.AllowManualRecipientOverride,
+            ct);
+    }
+
+    public async Task<(string Status, string Message, object? Details)> TestConnectionAsync(
+        string provider,
+        EmailOptions emailOpts,
+        ResendOptions resendOpts,
+        CancellationToken ct)
+    {
+        var normalized = IntegrationConfigStore.NormalizeEmailProvider(provider);
+        var missing = IntegrationConfigStore.GetMissingFields("EMAIL", normalized, emailOpts, resendOpts, new SmsOptions());
+        if (missing.Count > 0)
+        {
+            return ("NOT_CONFIGURED", $"Missing required fields: {string.Join(", ", missing)}.", null);
+        }
+
+        if (string.Equals(normalized, "Smtp", StringComparison.OrdinalIgnoreCase))
+        {
+            var host = emailOpts.Smtp.Host.Trim();
+            if (!IntegrationUrlValidator.TryValidateSmtpHost(host, out var normHost, out var hostErr))
+            {
+                return ("FAILED", hostErr ?? "Invalid SMTP host.", null);
+            }
+
+            var (safe, safeErr) = await IntegrationUrlValidator.IsHostSafeAsync(normHost, ct);
+            if (!safe)
+            {
+                return ("FAILED", safeErr ?? "SMTP host failed safety check.", null);
+            }
+
+            var secureSocketOptions = !emailOpts.Smtp.UseSsl
+                ? SecureSocketOptions.None
+                : emailOpts.Smtp.Port == 465
+                    ? SecureSocketOptions.SslOnConnect
+                    : SecureSocketOptions.StartTls;
+
+            var timeoutSec = Math.Clamp(emailOpts.TimeoutSeconds, 5, 60);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            linkedCts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
+
+            try
+            {
+                using var client = new SmtpClient();
+                client.Timeout = timeoutSec * 1000;
+                await client.ConnectAsync(normHost, emailOpts.Smtp.Port, secureSocketOptions, linkedCts.Token);
+                await client.AuthenticateAsync(emailOpts.Smtp.Username.Trim(), emailOpts.Smtp.Password, linkedCts.Token);
+                await client.DisconnectAsync(true, linkedCts.Token);
+                return ("WORKING", $"Connected and authenticated to {normHost}:{emailOpts.Smtp.Port} successfully.", new { host = normHost, port = emailOpts.Smtp.Port });
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                var safeMsg = IntegrationSecretProtector.SanitizeErrorText($"{ex.GetType().Name}: {ex.Message}", [emailOpts.Smtp.Password]);
+                return ("FAILED", safeMsg, null);
+            }
+        }
+
+        if (string.Equals(normalized, AzureProviderName, StringComparison.OrdinalIgnoreCase))
+        {
+            var connStr = emailOpts.Azure.ConnectionString.Trim();
+            var endpointStr = TryExtractConnectionEndpoint(connStr);
+            string? urlErr = null;
+            if (string.IsNullOrWhiteSpace(endpointStr) ||
+                !IntegrationUrlValidator.TryValidateHttpsBaseUrl(endpointStr, out var normEndpoint, out urlErr) ||
+                !Uri.TryCreate(normEndpoint, UriKind.Absolute, out var endpointUri))
+            {
+                return ("FAILED", urlErr ?? "Azure Email ConnectionString must contain a valid https:// endpoint.", null);
+            }
+
+            if (!TryGetOrCreateAzureClient(connStr, out _, out var clientErr))
+            {
+                return ("FAILED", clientErr ?? "Invalid Azure Email ConnectionString format.", null);
+            }
+
+            var (safe, safeErr) = await IntegrationUrlValidator.IsHostSafeAsync(endpointUri.Host, ct);
+            if (!safe)
+            {
+                return ("FAILED", safeErr ?? "Azure endpoint failed safety check.", null);
+            }
+
+            try
+            {
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                linkedCts.CancelAfter(TimeSpan.FromSeconds(10));
+                var http = _httpClientFactory.CreateClient("IntegrationHealth");
+                using var req = new HttpRequestMessage(HttpMethod.Head, endpointUri);
+                using var resp = await http.SendAsync(req, linkedCts.Token);
+                var senderAddr = !string.IsNullOrWhiteSpace(emailOpts.Azure.SenderAddress)
+                    ? emailOpts.Azure.SenderAddress.Trim()
+                    : emailOpts.FromEmail.Trim();
+                return (
+                    "WORKING",
+                    $"Connection string valid and {endpointUri.Host} endpoint reachable (HTTP {(int)resp.StatusCode}). Use 'Send Test Email' to verify domain linking and delivery.",
+                    new { endpointHost = endpointUri.Host, senderAddress = senderAddr });
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                var safeMsg = IntegrationSecretProtector.SanitizeErrorText($"{ex.GetType().Name}: {ex.Message}", [connStr]);
+                return ("FAILED", safeMsg, null);
+            }
+        }
+
+        if (string.Equals(normalized, "Resend", StringComparison.OrdinalIgnoreCase))
+        {
+            var rawBase = string.IsNullOrWhiteSpace(resendOpts.BaseUrl) ? "https://api.resend.com" : resendOpts.BaseUrl.Trim();
+            if (!IntegrationUrlValidator.TryValidateHttpsBaseUrl(rawBase, out var normBase, out var urlErr) ||
+                !Uri.TryCreate(normBase, UriKind.Absolute, out var baseUri))
+            {
+                return ("FAILED", urlErr ?? "Invalid Resend Base URL.", null);
+            }
+
+            var (safe, safeErr) = await IntegrationUrlValidator.IsHostSafeAsync(baseUri.Host, ct);
+            if (!safe)
+            {
+                return ("FAILED", safeErr ?? "Resend host failed safety check.", null);
+            }
+
+            var timeoutSec = Math.Clamp(resendOpts.TimeoutSeconds, 2, 60);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            linkedCts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
+
+            try
+            {
+                var http = _httpClientFactory.CreateClient("Resend");
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"{normBase}/domains");
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", resendOpts.ApiKey.Trim());
+                using var resp = await http.SendAsync(req, linkedCts.Token);
+                if (resp.IsSuccessStatusCode)
+                {
+                    int? domainCount = null;
+                    try
+                    {
+                        using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync(linkedCts.Token), cancellationToken: linkedCts.Token);
+                        if (doc.RootElement.TryGetProperty("data", out var dataProp) && dataProp.ValueKind == JsonValueKind.Array)
+                        {
+                            domainCount = dataProp.GetArrayLength();
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore domain count parse failure
+                    }
+
+                    return ("WORKING", "Resend API key verified.", new { domainCount });
+                }
+
+                return ("FAILED", $"Resend API returned HTTP {(int)resp.StatusCode}.", null);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                var safeMsg = IntegrationSecretProtector.SanitizeErrorText($"{ex.GetType().Name}: {ex.Message}", [resendOpts.ApiKey]);
+                return ("FAILED", safeMsg, null);
+            }
+        }
+
+        return ("FAILED", $"Unsupported email provider '{provider}'.", null);
+    }
+
+    private static string? TryExtractConnectionEndpoint(string connectionString)
+    {
+        foreach (var part in connectionString.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var eq = part.IndexOf('=');
+            if (eq > 0 && string.Equals(part[..eq].Trim(), "endpoint", StringComparison.OrdinalIgnoreCase))
+            {
+                return part[(eq + 1)..].Trim();
+            }
+        }
+
+        return null;
+    }
+
+    private async Task<EmailNotificationResult> SendCoreAsync(
+        EmailOptions emailOpts,
+        ResendOptions resendOpts,
+        IReadOnlyList<string> toEmails,
+        string subject,
+        string html,
+        IReadOnlyList<EmailAttachment>? attachments,
+        string? textBody,
+        bool bypassAllowlist,
+        CancellationToken ct)
+    {
+        var useEmailSection = emailOpts.Enabled;
         var useResendLegacy = !useEmailSection &&
-                              _resendOptions.Enabled &&
-                              !string.IsNullOrWhiteSpace(_resendOptions.ApiKey);
-        var activeProvider = ResolveActiveProviderName();
-        var activeFromEmail = ResolveActiveFromEmail();
+                              resendOpts.Enabled &&
+                              !string.IsNullOrWhiteSpace(resendOpts.ApiKey);
+        var activeProvider = useEmailSection
+            ? NormalizeConfiguredProvider(emailOpts.Provider)
+            : (useResendLegacy ? "Resend" : NormalizeConfiguredProvider(emailOpts.Provider));
+        var activeFromEmail = useEmailSection
+            ? (IsAzureEmailProvider(emailOpts.Provider) && !string.IsNullOrWhiteSpace(emailOpts.Azure.SenderAddress)
+                ? emailOpts.Azure.SenderAddress.Trim()
+                : (string.IsNullOrWhiteSpace(emailOpts.FromEmail) ? null : emailOpts.FromEmail.Trim()))
+            : (useResendLegacy
+                ? (string.IsNullOrWhiteSpace(resendOpts.FromEmail) ? null : resendOpts.FromEmail.Trim())
+                : (string.IsNullOrWhiteSpace(emailOpts.FromEmail) ? null : emailOpts.FromEmail.Trim()));
 
         if (!useEmailSection && !useResendLegacy)
         {
@@ -435,7 +687,7 @@ public sealed class TransactionalEmailService
                 FromEmail: activeFromEmail);
         }
 
-        var provider = NormalizeConfiguredProvider(_emailOptions.Provider);
+        var provider = NormalizeConfiguredProvider(emailOpts.Provider);
 
         if (useEmailSection &&
             !string.Equals(provider, "Smtp", StringComparison.OrdinalIgnoreCase) &&
@@ -446,7 +698,7 @@ public sealed class TransactionalEmailService
                 Attempted: false,
                 Sent: false,
                 MessageId: null,
-                SkippedReason: $"Unsupported email provider '{_emailOptions.Provider}'",
+                SkippedReason: $"Unsupported email provider '{emailOpts.Provider}'",
                 Error: null,
                 Provider: provider,
                 FromEmail: activeFromEmail);
@@ -486,7 +738,9 @@ public sealed class TransactionalEmailService
                 FromEmail: activeFromEmail);
         }
 
-        var effectiveSubject = FormatEffectiveSubject(subject);
+        var effectiveSubject = emailOpts.Enabled && !string.IsNullOrWhiteSpace(emailOpts.SubjectPrefix)
+            ? $"{emailOpts.SubjectPrefix}{subject}"
+            : subject;
 
         IReadOnlyList<string> effectiveRecipients = normalizedRecipients;
         var intendedCsv = string.Join(", ", normalizedRecipients);
@@ -494,14 +748,14 @@ public sealed class TransactionalEmailService
         var effectiveHtml = html;
         var effectiveText = textBody;
 
-        var effectiveBypass = useEmailSection && bypassAllowlist && _emailOptions.AllowManualRecipientOverride;
+        var effectiveBypass = useEmailSection && bypassAllowlist && emailOpts.AllowManualRecipientOverride;
         if (!effectiveBypass)
         {
-            var hasAllowlist = useEmailSection && !string.IsNullOrWhiteSpace(_emailOptions.AllowedRecipients);
+            var hasAllowlist = useEmailSection && !string.IsNullOrWhiteSpace(emailOpts.AllowedRecipients);
             var allAllowed = false;
             if (hasAllowlist)
             {
-                if (!TryParseEmailList(_emailOptions.AllowedRecipients!, out var allowedTargets))
+                if (!TryParseEmailList(emailOpts.AllowedRecipients!, out var allowedTargets))
                 {
                     return new EmailNotificationResult(
                         Attempted: false,
@@ -518,7 +772,7 @@ public sealed class TransactionalEmailService
                     .ToList();
                 allAllowed = blocked.Count == 0;
 
-                if (!allAllowed && string.IsNullOrWhiteSpace(_emailOptions.RedirectAllTo))
+                if (!allAllowed && string.IsNullOrWhiteSpace(emailOpts.RedirectAllTo))
                 {
                     return new EmailNotificationResult(
                         Attempted: false,
@@ -533,9 +787,9 @@ public sealed class TransactionalEmailService
                 }
             }
 
-            if (useEmailSection && !allAllowed && !string.IsNullOrWhiteSpace(_emailOptions.RedirectAllTo))
+            if (useEmailSection && !allAllowed && !string.IsNullOrWhiteSpace(emailOpts.RedirectAllTo))
             {
-                if (!TryParseEmailList(_emailOptions.RedirectAllTo, out var redirectTargets))
+                if (!TryParseEmailList(emailOpts.RedirectAllTo, out var redirectTargets))
                 {
                     return new EmailNotificationResult(
                         Attempted: false,
@@ -560,27 +814,29 @@ public sealed class TransactionalEmailService
 
         if (useEmailSection && string.Equals(provider, "Smtp", StringComparison.OrdinalIgnoreCase))
         {
-            return await SendViaSmtpAsync(effectiveRecipients, effectiveSubject, effectiveHtml, effectiveText, attachments, isRedirected, ct);
+            return await SendViaSmtpAsync(emailOpts, effectiveRecipients, effectiveSubject, effectiveHtml, effectiveText, attachments, isRedirected, ct);
         }
 
         if (useEmailSection && string.Equals(provider, AzureProviderName, StringComparison.OrdinalIgnoreCase))
         {
-            return await SendViaAzureAsync(effectiveRecipients, effectiveSubject, effectiveHtml, effectiveText, attachments, isRedirected, ct);
+            return await SendViaAzureAsync(emailOpts, effectiveRecipients, effectiveSubject, effectiveHtml, effectiveText, attachments, isRedirected, ct);
         }
 
         return await SendViaResendAsync(
+            resendOpts,
             effectiveRecipients,
             effectiveSubject,
             effectiveHtml,
             attachments,
-            fromEmailOverride: useEmailSection ? _emailOptions.FromEmail : null,
-            fromNameOverride: useEmailSection ? _emailOptions.FromName : null,
-            timeoutOverride: useEmailSection ? _emailOptions.TimeoutSeconds : null,
+            fromEmailOverride: useEmailSection ? emailOpts.FromEmail : null,
+            fromNameOverride: useEmailSection ? emailOpts.FromName : null,
+            timeoutOverride: useEmailSection ? emailOpts.TimeoutSeconds : null,
             isRedirected: isRedirected,
             ct: ct);
     }
 
     private async Task<EmailNotificationResult> SendViaSmtpAsync(
+        EmailOptions emailOpts,
         IReadOnlyList<string> toEmails,
         string subject,
         string html,
@@ -590,7 +846,7 @@ public sealed class TransactionalEmailService
         CancellationToken ct)
     {
         var effectiveRecipientsCsv = string.Join(", ", toEmails);
-        var smtp = _emailOptions.Smtp;
+        var smtp = emailOpts.Smtp;
         if (string.IsNullOrWhiteSpace(smtp.Host))
         {
             return new EmailNotificationResult(
@@ -600,12 +856,12 @@ public sealed class TransactionalEmailService
                 SkippedReason: "SMTP host not configured",
                 Error: null,
                 Provider: "Smtp",
-                FromEmail: ResolveActiveFromEmail(),
+                FromEmail: string.IsNullOrWhiteSpace(emailOpts.FromEmail) ? null : emailOpts.FromEmail.Trim(),
                 EffectiveRecipient: effectiveRecipientsCsv,
                 IsRedirected: isRedirected);
         }
 
-        var fromEmail = _emailOptions.FromEmail?.Trim();
+        var fromEmail = emailOpts.FromEmail?.Trim();
         if (string.IsNullOrWhiteSpace(fromEmail) || !System.Net.Mail.MailAddress.TryCreate(fromEmail, out _))
         {
             return new EmailNotificationResult(
@@ -620,9 +876,9 @@ public sealed class TransactionalEmailService
                 IsRedirected: isRedirected);
         }
 
-        var fromName = string.IsNullOrWhiteSpace(_emailOptions.FromName)
+        var fromName = string.IsNullOrWhiteSpace(emailOpts.FromName)
             ? fromEmail
-            : _emailOptions.FromName.Trim();
+            : emailOpts.FromName.Trim();
 
         var message = new MimeMessage();
         message.From.Add(new MailboxAddress(fromName, fromEmail));
@@ -631,10 +887,10 @@ public sealed class TransactionalEmailService
             message.To.Add(MailboxAddress.Parse(recipient));
         }
 
-        if (!string.IsNullOrWhiteSpace(_emailOptions.ReplyToEmail) &&
-            System.Net.Mail.MailAddress.TryCreate(_emailOptions.ReplyToEmail.Trim(), out _))
+        if (!string.IsNullOrWhiteSpace(emailOpts.ReplyToEmail) &&
+            System.Net.Mail.MailAddress.TryCreate(emailOpts.ReplyToEmail.Trim(), out _))
         {
-            message.ReplyTo.Add(MailboxAddress.Parse(_emailOptions.ReplyToEmail.Trim()));
+            message.ReplyTo.Add(MailboxAddress.Parse(emailOpts.ReplyToEmail.Trim()));
         }
 
         if (string.IsNullOrWhiteSpace(message.MessageId))
@@ -673,7 +929,7 @@ public sealed class TransactionalEmailService
                 ? SecureSocketOptions.SslOnConnect
                 : SecureSocketOptions.StartTls;
 
-        var timeoutSec = Math.Clamp(_emailOptions.TimeoutSeconds, 5, 60);
+        var timeoutSec = Math.Clamp(emailOpts.TimeoutSeconds, 5, 60);
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         linkedCts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
 
@@ -727,6 +983,7 @@ public sealed class TransactionalEmailService
     }
 
     private async Task<EmailNotificationResult> SendViaResendAsync(
+        ResendOptions resendOpts,
         IReadOnlyList<string> toEmails,
         string subject,
         string html,
@@ -738,7 +995,7 @@ public sealed class TransactionalEmailService
         CancellationToken ct)
     {
         var effectiveRecipientsCsv = string.Join(", ", toEmails);
-        if (string.IsNullOrWhiteSpace(_resendOptions.ApiKey))
+        if (string.IsNullOrWhiteSpace(resendOpts.ApiKey))
         {
             return new EmailNotificationResult(
                 Attempted: false,
@@ -747,14 +1004,14 @@ public sealed class TransactionalEmailService
                 SkippedReason: "Resend API key not configured",
                 Error: null,
                 Provider: "Resend",
-                FromEmail: fromEmailOverride ?? _resendOptions.FromEmail,
+                FromEmail: fromEmailOverride ?? resendOpts.FromEmail,
                 EffectiveRecipient: effectiveRecipientsCsv,
                 IsRedirected: isRedirected);
         }
 
         var rawFromEmail = !string.IsNullOrWhiteSpace(fromEmailOverride)
             ? fromEmailOverride.Trim()
-            : _resendOptions.FromEmail?.Trim();
+            : resendOpts.FromEmail?.Trim();
 
         if (string.IsNullOrWhiteSpace(rawFromEmail) || !System.Net.Mail.MailAddress.TryCreate(rawFromEmail, out _))
         {
@@ -772,17 +1029,17 @@ public sealed class TransactionalEmailService
 
         var rawFromName = !string.IsNullOrWhiteSpace(fromNameOverride)
             ? fromNameOverride.Trim()
-            : _resendOptions.FromName?.Trim();
+            : resendOpts.FromName?.Trim();
 
-        var baseUrl = string.IsNullOrWhiteSpace(_resendOptions.BaseUrl)
+        var baseUrl = string.IsNullOrWhiteSpace(resendOpts.BaseUrl)
             ? "https://api.resend.com"
-            : _resendOptions.BaseUrl.Trim().TrimEnd('/');
+            : resendOpts.BaseUrl.Trim().TrimEnd('/');
 
         var fromDisplay = string.IsNullOrWhiteSpace(rawFromName)
             ? rawFromEmail
             : $"{rawFromName} <{rawFromEmail}>";
 
-        var timeoutSec = Math.Clamp(timeoutOverride ?? _resendOptions.TimeoutSeconds, 2, 60);
+        var timeoutSec = Math.Clamp(timeoutOverride ?? resendOpts.TimeoutSeconds, 2, 60);
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         linkedCts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
 
@@ -796,7 +1053,7 @@ public sealed class TransactionalEmailService
         {
             var httpClient = _httpClientFactory.CreateClient("Resend");
             using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/emails");
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _resendOptions.ApiKey.Trim());
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", resendOpts.ApiKey.Trim());
             req.Content = JsonContent.Create(new ResendSendRequest(
                 From: fromDisplay,
                 To: [.. toEmails],
@@ -866,17 +1123,11 @@ public sealed class TransactionalEmailService
 
     private bool TryGetOrCreateAzureClient(string connectionString, out EmailClient? client, out string? error)
     {
-        var existing = Volatile.Read(ref _azureEmailClient);
-        if (existing is not null)
-        {
-            client = existing;
-            error = null;
-            return true;
-        }
-
+        var keyHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(connectionString)));
         lock (_azureClientLock)
         {
-            if (_azureEmailClient is not null)
+            if (_azureEmailClient is not null &&
+                string.Equals(_azureClientKeyHash, keyHash, StringComparison.Ordinal))
             {
                 client = _azureEmailClient;
                 error = null;
@@ -886,6 +1137,7 @@ public sealed class TransactionalEmailService
             try
             {
                 _azureEmailClient = new EmailClient(connectionString);
+                _azureClientKeyHash = keyHash;
                 client = _azureEmailClient;
                 error = null;
                 return true;
@@ -901,6 +1153,7 @@ public sealed class TransactionalEmailService
     }
 
     private async Task<EmailNotificationResult> SendViaAzureAsync(
+        EmailOptions emailOpts,
         IReadOnlyList<string> toEmails,
         string subject,
         string html,
@@ -909,11 +1162,11 @@ public sealed class TransactionalEmailService
         bool isRedirected,
         CancellationToken ct)
     {
-        var azure = _emailOptions.Azure;
+        var azure = emailOpts.Azure;
         var effectiveRecipientsCsv = string.Join(", ", toEmails);
         var fromEmail = !string.IsNullOrWhiteSpace(azure.SenderAddress)
             ? azure.SenderAddress.Trim()
-            : _emailOptions.FromEmail?.Trim();
+            : emailOpts.FromEmail?.Trim();
 
         if (string.IsNullOrWhiteSpace(azure.ConnectionString))
         {
@@ -972,12 +1225,12 @@ public sealed class TransactionalEmailService
         var recipients = new EmailRecipients(toEmails.Select(static addr => new EmailAddress(addr)).ToList());
         var message = new EmailMessage(parsedFrom.Address, recipients, content);
 
-        if (!string.IsNullOrWhiteSpace(_emailOptions.ReplyToEmail) &&
-            System.Net.Mail.MailAddress.TryCreate(_emailOptions.ReplyToEmail.Trim(), out var parsedReplyTo))
+        if (!string.IsNullOrWhiteSpace(emailOpts.ReplyToEmail) &&
+            System.Net.Mail.MailAddress.TryCreate(emailOpts.ReplyToEmail.Trim(), out var parsedReplyTo))
         {
-            var replyToDisplay = string.IsNullOrWhiteSpace(_emailOptions.FromName)
+            var replyToDisplay = string.IsNullOrWhiteSpace(emailOpts.FromName)
                 ? null
-                : _emailOptions.FromName.Trim();
+                : emailOpts.FromName.Trim();
             message.ReplyTo.Add(string.IsNullOrWhiteSpace(replyToDisplay)
                 ? new EmailAddress(parsedReplyTo.Address)
                 : new EmailAddress(parsedReplyTo.Address, replyToDisplay));
@@ -997,7 +1250,7 @@ public sealed class TransactionalEmailService
             }
         }
 
-        var timeoutSec = Math.Clamp(_emailOptions.TimeoutSeconds, 5, 120);
+        var timeoutSec = Math.Clamp(emailOpts.TimeoutSeconds, 5, 120);
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         linkedCts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
 
