@@ -79,6 +79,13 @@ public sealed record EmailSettingsViewDto(
     ResendSettingsViewDto Resend,
     IReadOnlyList<ProviderStatusSummaryDto> Providers);
 
+public sealed record ItexmoSettingsViewDto(
+    string BaseUrl,
+    string Email,
+    string SenderId,
+    SecretFieldStateDto Password,
+    SecretFieldStateDto ApiCode);
+
 public sealed record SemaphoreSettingsViewDto(
     string BaseUrl,
     string SenderName,
@@ -108,6 +115,7 @@ public sealed record SmsSettingsViewDto(
     int BalanceCacheSeconds,
     SecretFieldStateDto InternalApiKey,
     SecretFieldStateDto M360WebhookSecret,
+    ItexmoSettingsViewDto Itexmo,
     SemaphoreSettingsViewDto Semaphore,
     M360SettingsViewDto M360,
     IReadOnlyList<ProviderStatusSummaryDto> Providers);
@@ -171,6 +179,15 @@ public sealed class EmailUpdatePatch
     public ResendUpdatePatch? Resend { get; set; }
 }
 
+public sealed class ItexmoUpdatePatch
+{
+    public string? BaseUrl { get; set; }
+    public string? Email { get; set; }
+    public string? SenderId { get; set; }
+    public SecretUpdateInput? Password { get; set; }
+    public SecretUpdateInput? ApiCode { get; set; }
+}
+
 public sealed class SemaphoreUpdatePatch
 {
     public string? BaseUrl { get; set; }
@@ -205,6 +222,7 @@ public sealed class SmsUpdatePatch
     public int? BalanceCacheSeconds { get; set; }
     public SecretUpdateInput? InternalApiKey { get; set; }
     public SecretUpdateInput? M360WebhookSecret { get; set; }
+    public ItexmoUpdatePatch? Itexmo { get; set; }
     public SemaphoreUpdatePatch? Semaphore { get; set; }
     public M360UpdatePatch? M360 { get; set; }
 }

@@ -44,6 +44,7 @@ builder.Services.AddSingleton<IntegrationConfigStore>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<IntegrationConfigStore>());
 builder.Services.AddSingleton<ServiceOrderImageStorage>();
 builder.Services.AddHttpClient("Resend");
+builder.Services.AddHttpClient("Itexmo");
 builder.Services.AddHttpClient("Semaphore");
 builder.Services.AddHttpClient("M360");
 builder.Services.AddHttpClient("IntegrationHealth");

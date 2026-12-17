@@ -414,9 +414,9 @@ public static class IntegrationSettingsEndpoints
         else
         {
             provider = IntegrationConfigStore.NormalizeSmsProvider(rawProvider);
-            if (provider is not ("Semaphore" or "M360" or "DryRun"))
+            if (provider is not ("Itexmo" or "Semaphore" or "M360" or "DryRun"))
             {
-                errors["provider"] = ["SMS provider must be Semaphore, M360, or DryRun."];
+                errors["provider"] = ["SMS provider must be Itexmo, Semaphore, M360, or DryRun."];
                 return false;
             }
         }

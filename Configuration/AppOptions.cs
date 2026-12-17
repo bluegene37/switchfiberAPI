@@ -144,8 +144,18 @@ public sealed class SmsOptions
     public int DailyGlobalLimit { get; set; } = 500;
     public int BalanceCacheSeconds { get; set; } = 120;
     public string M360WebhookSecret { get; set; } = string.Empty;
+    public ItexmoSmsOptions Itexmo { get; set; } = new();
     public SemaphoreSmsOptions Semaphore { get; set; } = new();
     public M360SmsOptions M360 { get; set; } = new();
+}
+
+public sealed class ItexmoSmsOptions
+{
+    public string Email { get; set; } = string.Empty;
+    public string Password { get; set; } = string.Empty;
+    public string ApiCode { get; set; } = string.Empty;
+    public string BaseUrl { get; set; } = "https://api.itexmo.com/api";
+    public string SenderId { get; set; } = string.Empty;
 }
 
 public sealed class SemaphoreSmsOptions

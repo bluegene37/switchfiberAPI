@@ -166,8 +166,12 @@ public static partial class SmsEndpoints
             }
 
             var balanceSupported = options.Enabled &&
-                                   string.Equals(provider, "Semaphore", StringComparison.OrdinalIgnoreCase) &&
-                                   !string.IsNullOrWhiteSpace(options.Semaphore.ApiKey);
+                                   ((string.Equals(provider, "Semaphore", StringComparison.OrdinalIgnoreCase) &&
+                                     !string.IsNullOrWhiteSpace(options.Semaphore.ApiKey)) ||
+                                    (string.Equals(provider, "Itexmo", StringComparison.OrdinalIgnoreCase) &&
+                                     !string.IsNullOrWhiteSpace(options.Itexmo.Email) &&
+                                     !string.IsNullOrWhiteSpace(options.Itexmo.Password) &&
+                                     !string.IsNullOrWhiteSpace(options.Itexmo.ApiCode)));
 
             return Results.Ok(new SmsConfigStatusDto(
                 Enabled: options.Enabled,

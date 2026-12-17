@@ -304,6 +304,7 @@ public sealed class IntegrationConfigStore : IHostedService
 
         var smsProviders = new[]
         {
+            BuildProviderSummary("SMS", "Itexmo", s),
             BuildProviderSummary("SMS", "Semaphore", s),
             BuildProviderSummary("SMS", "M360", s),
             BuildProviderSummary("SMS", "DryRun", s)
@@ -355,6 +356,12 @@ public sealed class IntegrationConfigStore : IHostedService
             BalanceCacheSeconds: Math.Clamp(sms.BalanceCacheSeconds, 30, 3600),
             InternalApiKey: GetSecretState(s, "SMS", "General", "InternalApiKey"),
             M360WebhookSecret: GetSecretState(s, "SMS", "General", "M360WebhookSecret"),
+            Itexmo: new ItexmoSettingsViewDto(
+                BaseUrl: sms.Itexmo.BaseUrl ?? "https://api.itexmo.com/api",
+                Email: sms.Itexmo.Email ?? string.Empty,
+                SenderId: sms.Itexmo.SenderId ?? string.Empty,
+                Password: GetSecretState(s, "SMS", "Itexmo", "Password"),
+                ApiCode: GetSecretState(s, "SMS", "Itexmo", "ApiCode")),
             Semaphore: new SemaphoreSettingsViewDto(
                 BaseUrl: sms.Semaphore.BaseUrl ?? "https://api.semaphore.co/api/v4",
                 SenderName: sms.Semaphore.SenderName ?? string.Empty,
@@ -824,6 +831,49 @@ public sealed class IntegrationConfigStore : IHostedService
                     continue;
                 }
 
+                if (cat == "SMS" && prov == "Itexmo" && string.Equals(key, "BaseUrl", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.IsNullOrWhiteSpace(val) && !IntegrationUrlValidator.TryValidateHttpsBaseUrl(val, out _, out var urlErr))
+                    {
+                        errors["draftSettings.BaseUrl"] = [urlErr ?? "Invalid iTexMo Base URL."];
+                    }
+                    else
+                    {
+                        sms.Itexmo.BaseUrl = val?.Trim() ?? string.Empty;
+                    }
+                    hasDraft = true;
+                    continue;
+                }
+
+                if (cat == "SMS" && prov == "Itexmo" && string.Equals(key, "Email", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.IsNullOrWhiteSpace(val) && !IsValidSingleEmail(val))
+                    {
+                        errors["draftSettings.Email"] = ["Invalid iTexMo Account Email address."];
+                    }
+                    else
+                    {
+                        sms.Itexmo.Email = val?.Trim() ?? string.Empty;
+                    }
+                    hasDraft = true;
+                    continue;
+                }
+
+                if (cat == "SMS" && prov == "Itexmo" && string.Equals(key, "SenderId", StringComparison.OrdinalIgnoreCase))
+                {
+                    var trimmedSender = val?.Trim() ?? string.Empty;
+                    if (!string.IsNullOrEmpty(trimmedSender) && (trimmedSender.Length > 11 || trimmedSender.Contains('\r') || trimmedSender.Contains('\n')))
+                    {
+                        errors["draftSettings.SenderId"] = ["iTexMo Sender ID must be a single line of at most 11 characters."];
+                    }
+                    else
+                    {
+                        sms.Itexmo.SenderId = trimmedSender;
+                    }
+                    hasDraft = true;
+                    continue;
+                }
+
                 if (cat == "SMS" && prov == "Semaphore" && string.Equals(key, "BaseUrl", StringComparison.OrdinalIgnoreCase))
                 {
                     if (!string.IsNullOrWhiteSpace(val) && !IntegrationUrlValidator.TryValidateHttpsBaseUrl(val, out _, out var urlErr))
@@ -927,7 +977,13 @@ public sealed class IntegrationConfigStore : IHostedService
         }
         else if (cat == "SMS")
         {
-            if (prov == "Semaphore")
+            if (prov == "Itexmo")
+            {
+                if (string.IsNullOrWhiteSpace(sms.Itexmo.Email) || !IsValidSingleEmail(sms.Itexmo.Email)) missing.Add("Account Email");
+                if (string.IsNullOrWhiteSpace(sms.Itexmo.Password)) missing.Add("Account Password");
+                if (string.IsNullOrWhiteSpace(sms.Itexmo.ApiCode)) missing.Add("API Code");
+            }
+            else if (prov == "Semaphore")
             {
                 if (string.IsNullOrWhiteSpace(sms.Semaphore.ApiKey)) missing.Add("API Key");
             }
@@ -975,6 +1031,11 @@ public sealed class IntegrationConfigStore : IHostedService
         if (string.IsNullOrEmpty(raw) || string.Equals(raw, "DryRun", StringComparison.OrdinalIgnoreCase))
         {
             return "DryRun";
+        }
+
+        if (string.Equals(raw, "Itexmo", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Itexmo";
         }
 
         if (string.Equals(raw, "Semaphore", StringComparison.OrdinalIgnoreCase))
@@ -1503,9 +1564,9 @@ public sealed class IntegrationConfigStore : IHostedService
         if (patch.Provider is not null)
         {
             var norm = NormalizeSmsProvider(patch.Provider);
-            if (norm is not ("DryRun" or "Semaphore" or "M360"))
+            if (norm is not ("DryRun" or "Itexmo" or "Semaphore" or "M360"))
             {
-                errors["sms.provider"] = ["SMS provider must be DryRun, Semaphore, or M360."];
+                errors["sms.provider"] = ["SMS provider must be DryRun, Itexmo, Semaphore, or M360."];
             }
             else
             {
@@ -1675,6 +1736,81 @@ public sealed class IntegrationConfigStore : IHostedService
             secretWrites,
             updatedSecretNames,
             clearedSecretNames);
+
+        if (patch.Itexmo is not null)
+        {
+            if (patch.Itexmo.BaseUrl is not null)
+            {
+                var trimmed = patch.Itexmo.BaseUrl.Trim();
+                if (!string.IsNullOrEmpty(trimmed))
+                {
+                    if (!IntegrationUrlValidator.TryValidateHttpsBaseUrl(trimmed, out var normUrl, out var urlErr))
+                    {
+                        errors["sms.itexmo.baseUrl"] = [urlErr ?? "Invalid iTexMo Base URL."];
+                    }
+                    else
+                    {
+                        sms.Itexmo.BaseUrl = normUrl;
+                        AddSetting(settingWrites, changedSettingNames, "SMS", "Itexmo", "BaseUrl", normUrl, "URL");
+                    }
+                }
+                else
+                {
+                    sms.Itexmo.BaseUrl = "https://api.itexmo.com/api";
+                    AddSetting(settingWrites, changedSettingNames, "SMS", "Itexmo", "BaseUrl", sms.Itexmo.BaseUrl, "URL");
+                }
+            }
+
+            if (patch.Itexmo.Email is not null)
+            {
+                var trimmed = patch.Itexmo.Email.Trim();
+                if (!string.IsNullOrEmpty(trimmed) && !IsValidSingleEmail(trimmed))
+                {
+                    errors["sms.itexmo.email"] = ["Enter a valid iTexMo Account Email address."];
+                }
+                else
+                {
+                    sms.Itexmo.Email = trimmed;
+                    AddSetting(settingWrites, changedSettingNames, "SMS", "Itexmo", "Email", trimmed, "EMAIL");
+                }
+            }
+
+            if (patch.Itexmo.SenderId is not null)
+            {
+                var trimmed = patch.Itexmo.SenderId.Trim();
+                if (trimmed.Length > 11 || trimmed.Contains('\r') || trimmed.Contains('\n'))
+                {
+                    errors["sms.itexmo.senderId"] = ["iTexMo Sender ID must be a single line of at most 11 characters."];
+                }
+                else
+                {
+                    sms.Itexmo.SenderId = trimmed;
+                    AddSetting(settingWrites, changedSettingNames, "SMS", "Itexmo", "SenderId", trimmed, "STRING");
+                }
+            }
+
+            HandleSecretPatch(
+                patch.Itexmo.Password,
+                "SMS",
+                "Itexmo",
+                "Password",
+                val => sms.Itexmo.Password = val,
+                keyErrors,
+                secretWrites,
+                updatedSecretNames,
+                clearedSecretNames);
+
+            HandleSecretPatch(
+                patch.Itexmo.ApiCode,
+                "SMS",
+                "Itexmo",
+                "ApiCode",
+                val => sms.Itexmo.ApiCode = val,
+                keyErrors,
+                secretWrites,
+                updatedSecretNames,
+                clearedSecretNames);
+        }
 
         if (patch.Semaphore is not null)
         {
@@ -2018,6 +2154,10 @@ public sealed class IntegrationConfigStore : IHostedService
         new("SMS", "General", "DailyGlobalLimit", sms.DailyGlobalLimit.ToString(System.Globalization.CultureInfo.InvariantCulture), "INT"),
         new("SMS", "General", "BalanceCacheSeconds", sms.BalanceCacheSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture), "INT"),
 
+        new("SMS", "Itexmo", "BaseUrl", sms.Itexmo.BaseUrl ?? "https://api.itexmo.com/api", "URL"),
+        new("SMS", "Itexmo", "Email", sms.Itexmo.Email ?? string.Empty, "EMAIL"),
+        new("SMS", "Itexmo", "SenderId", sms.Itexmo.SenderId ?? string.Empty, "STRING"),
+
         new("SMS", "Semaphore", "BaseUrl", sms.Semaphore.BaseUrl ?? "https://api.semaphore.co/api/v4", "URL"),
         new("SMS", "Semaphore", "SenderName", sms.Semaphore.SenderName ?? string.Empty, "STRING"),
         new("SMS", "Semaphore", "UsePriorityEndpoint", BoolStr(sms.Semaphore.UsePriorityEndpoint), "BOOL"),
@@ -2034,6 +2174,8 @@ public sealed class IntegrationConfigStore : IHostedService
         new("EMAIL", "Resend", "ApiKey", resend.ApiKey, Clear: false),
         new("SMS", "General", "InternalApiKey", sms.InternalApiKey, Clear: false),
         new("SMS", "General", "M360WebhookSecret", sms.M360WebhookSecret, Clear: false),
+        new("SMS", "Itexmo", "Password", sms.Itexmo.Password, Clear: false),
+        new("SMS", "Itexmo", "ApiCode", sms.Itexmo.ApiCode, Clear: false),
         new("SMS", "Semaphore", "ApiKey", sms.Semaphore.ApiKey, Clear: false),
         new("SMS", "M360", "AppKey", sms.M360.AppKey, Clear: false),
         new("SMS", "M360", "AppSecret", sms.M360.AppSecret, Clear: false)
@@ -2158,6 +2300,16 @@ public sealed class IntegrationConfigStore : IHostedService
                 if (int.TryParse(val, out var balCache)) { sms.BalanceCacheSeconds = Math.Clamp(balCache, 30, 3600); return true; }
                 return false;
 
+            case "SMS|ITEXMO|BASEURL":
+                sms.Itexmo.BaseUrl = string.IsNullOrWhiteSpace(val) ? "https://api.itexmo.com/api" : val.Trim();
+                return true;
+            case "SMS|ITEXMO|EMAIL":
+                sms.Itexmo.Email = val.Trim();
+                return true;
+            case "SMS|ITEXMO|SENDERID":
+                sms.Itexmo.SenderId = val.Trim();
+                return true;
+
             case "SMS|SEMAPHORE|BASEURL":
                 sms.Semaphore.BaseUrl = string.IsNullOrWhiteSpace(val) ? "https://api.semaphore.co/api/v4" : val.Trim();
                 return true;
@@ -2190,6 +2342,8 @@ public sealed class IntegrationConfigStore : IHostedService
             "EMAIL|RESEND|APIKEY" or
             "SMS|GENERAL|INTERNALAPIKEY" or
             "SMS|GENERAL|M360WEBHOOKSECRET" or
+            "SMS|ITEXMO|PASSWORD" or
+            "SMS|ITEXMO|APICODE" or
             "SMS|SEMAPHORE|APIKEY" or
             "SMS|M360|APPKEY" or
             "SMS|M360|APPSECRET";
@@ -2219,6 +2373,12 @@ public sealed class IntegrationConfigStore : IHostedService
                 break;
             case "SMS|GENERAL|M360WEBHOOKSECRET":
                 sms.M360WebhookSecret = value;
+                break;
+            case "SMS|ITEXMO|PASSWORD":
+                sms.Itexmo.Password = value;
+                break;
+            case "SMS|ITEXMO|APICODE":
+                sms.Itexmo.ApiCode = value;
                 break;
             case "SMS|SEMAPHORE|APIKEY":
                 sms.Semaphore.ApiKey = value;
@@ -2288,6 +2448,14 @@ public sealed class IntegrationConfigStore : IHostedService
         DailyGlobalLimit = src.DailyGlobalLimit,
         BalanceCacheSeconds = src.BalanceCacheSeconds,
         M360WebhookSecret = src.M360WebhookSecret,
+        Itexmo = new ItexmoSmsOptions
+        {
+            Email = src.Itexmo.Email,
+            Password = src.Itexmo.Password,
+            ApiCode = src.Itexmo.ApiCode,
+            BaseUrl = src.Itexmo.BaseUrl,
+            SenderId = src.Itexmo.SenderId
+        },
         Semaphore = new SemaphoreSmsOptions
         {
             ApiKey = src.Semaphore.ApiKey,
