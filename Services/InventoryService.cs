@@ -62,6 +62,11 @@ public sealed class InventoryService
         "GOOD", "DAMAGED", "LOST"
     };
 
+    private static readonly HashSet<string> AllowedTransferTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ISSUE_TO_TEAM", "SITE_OUT", "RETURN_TO_WAREHOUSE"
+    };
+
     private readonly SqlConnectionFactory _db;
     private readonly IOutputCacheStore _outputCacheStore;
     private readonly WatermarkSnapshotCache _snapshotCache;
@@ -146,7 +151,10 @@ public sealed class InventoryService
                    AND ExpectedReturnDate < CAST(SYSUTCDATETIME() AS DATE)) AS OverdueBorrowedCount,
                 (SELECT COUNT(*)
                  FROM dbo.InvDefectiveLogs
-                 WHERE Disposition IN ('PENDING_INSPECTION', 'QUARANTINE')) AS PendingDefectiveCount;
+                 WHERE Disposition IN ('PENDING_INSPECTION', 'QUARANTINE')) AS PendingDefectiveCount,
+                (SELECT COUNT(*)
+                 FROM dbo.InvTransferForms
+                 WHERE Status = 'PENDING_RECEIPT') AS PendingTransferFormsCount;
             """;
 
         const string dailySql = """
@@ -920,14 +928,17 @@ public sealed class InventoryService
 
             if (serials.Count > 0)
             {
+                var runningBal = bal.QtyOnHandBase;
                 foreach (var sn in serials)
                 {
                     await RegisterOrReceiveSerialInTxAsync(conn, tx, item.Id, sn, destLoc.Id, destLoc.TeamId, req.SupplierId, refNo, actor, ct);
+                    runningBal += 1m;
                     var mId = await InsertMovementTxAsync(
                         conn, tx, "STOCK_IN", item.Id, null, destLoc.Id,
                         1m, 1m, "PCS", "PURCHASE", refNo, req.SupplierId, sn,
                         hasVariance: false, varianceReason: null,
-                        remarks: line.Remarks ?? req.Remarks, actor, ct);
+                        remarks: line.Remarks ?? req.Remarks, actor, ct,
+                        balanceAfterFromBase: null, balanceAfterToBase: runningBal);
                     movementIds.Add(mId);
                     totalSerials++;
                 }
@@ -938,7 +949,8 @@ public sealed class InventoryService
                     conn, tx, "STOCK_IN", item.Id, null, destLoc.Id,
                     qtyBase, effectiveQty, unit, "PURCHASE", refNo, req.SupplierId, null,
                     hasVariance: false, varianceReason: null,
-                    remarks: line.Remarks ?? req.Remarks, actor, ct);
+                    remarks: line.Remarks ?? req.Remarks, actor, ct,
+                    balanceAfterFromBase: null, balanceAfterToBase: newOnHand);
                 movementIds.Add(mId);
             }
         }
@@ -1036,14 +1048,19 @@ public sealed class InventoryService
 
             if (serials.Count > 0)
             {
+                var runningSrc = srcBal.QtyOnHandBase;
+                var runningDst = dstBal.QtyOnHandBase;
                 foreach (var sn in serials)
                 {
                     await IssueSerialToTeamTxAsync(conn, tx, item.Id, sn, sourceLoc.Id, vanLoc.Id, req.TeamId, actor, ct);
+                    runningSrc -= 1m;
+                    runningDst += 1m;
                     var mId = await InsertMovementTxAsync(
                         conn, tx, "ISSUE_TO_TEAM", item.Id, sourceLoc.Id, vanLoc.Id,
                         1m, 1m, "PCS", "TEAM_ISSUE", refNo, null, sn,
                         hasVariance: false, varianceReason: null,
-                        remarks: line.Remarks ?? req.Remarks, actor, ct);
+                        remarks: line.Remarks ?? req.Remarks, actor, ct,
+                        balanceAfterFromBase: runningSrc, balanceAfterToBase: runningDst);
                     movementIds.Add(mId);
                     totalSerials++;
                 }
@@ -1054,7 +1071,9 @@ public sealed class InventoryService
                     conn, tx, "ISSUE_TO_TEAM", item.Id, sourceLoc.Id, vanLoc.Id,
                     qtyBase, effectiveQty, unit, "TEAM_ISSUE", refNo, null, null,
                     hasVariance: false, varianceReason: null,
-                    remarks: line.Remarks ?? req.Remarks, actor, ct);
+                    remarks: line.Remarks ?? req.Remarks, actor, ct,
+                    balanceAfterFromBase: srcBal.QtyOnHandBase - qtyBase,
+                    balanceAfterToBase: dstBal.QtyOnHandBase + qtyBase);
                 movementIds.Add(mId);
             }
         }
@@ -1139,14 +1158,19 @@ public sealed class InventoryService
 
             if (serials.Count > 0)
             {
+                var runningVan = vanBal.QtyOnHandBase;
+                var runningWh = whBal.QtyOnHandBase;
                 foreach (var sn in serials)
                 {
                     await ReturnSerialToWarehouseTxAsync(conn, tx, item.Id, sn, destLoc.Id, actor, ct);
+                    runningVan -= 1m;
+                    runningWh += 1m;
                     var mId = await InsertMovementTxAsync(
                         conn, tx, "RETURN_TO_WAREHOUSE", item.Id, vanLoc.Id, destLoc.Id,
                         1m, 1m, "PCS", "TEAM_RETURN", refNo, null, sn,
                         hasVariance: false, varianceReason: null,
-                        remarks: line.Remarks ?? req.Remarks, actor, ct);
+                        remarks: line.Remarks ?? req.Remarks, actor, ct,
+                        balanceAfterFromBase: runningVan, balanceAfterToBase: runningWh);
                     movementIds.Add(mId);
                     totalSerials++;
                 }
@@ -1157,7 +1181,9 @@ public sealed class InventoryService
                     conn, tx, "RETURN_TO_WAREHOUSE", item.Id, vanLoc.Id, destLoc.Id,
                     qtyBase, effectiveQty, unit, "TEAM_RETURN", refNo, null, null,
                     hasVariance: false, varianceReason: null,
-                    remarks: line.Remarks ?? req.Remarks, actor, ct);
+                    remarks: line.Remarks ?? req.Remarks, actor, ct,
+                    balanceAfterFromBase: vanBal.QtyOnHandBase - qtyBase,
+                    balanceAfterToBase: whBal.QtyOnHandBase + qtyBase);
                 movementIds.Add(mId);
             }
         }
@@ -1235,7 +1261,9 @@ public sealed class InventoryService
             varianceReason: newBalance < 0 ? "Negative balance after adjustment" : null,
             remarks: req.Reason.Trim(),
             actor,
-            ct);
+            ct,
+            balanceAfterFromBase: signedDelta < 0 ? newBalance : null,
+            balanceAfterToBase: signedDelta > 0 ? newBalance : null);
 
         await tx.CommitAsync(ct);
         await EvictCachesAsync(evictJobOrders: false, evictServiceOrders: false, ct);
@@ -1306,7 +1334,9 @@ public sealed class InventoryService
                 varianceReason: reason,
                 remarks: line.Remarks ?? req.Remarks ?? reason,
                 actor,
-                ct);
+                ct,
+                balanceAfterFromBase: diff < 0 ? countedBase : null,
+                balanceAfterToBase: diff > 0 ? countedBase : null);
             movementIds.Add(mId);
         }
 
@@ -1322,6 +1352,678 @@ public sealed class InventoryService
             ReferenceNo = refNo,
             Movements = movements
         };
+    }
+
+    // -------------------------------------------------------------------------
+    // Materials Transfer Forms (MTF) — Admin Release, Print, Tech Sign-Off & Cancel
+    // -------------------------------------------------------------------------
+
+    public async Task<IReadOnlyList<InvTransferFormDto>> ListTransferFormsAsync(
+        string? status,
+        string? transferType,
+        int? teamId,
+        DateTime? fromDate,
+        DateTime? toDate,
+        string? search,
+        int? limit,
+        CancellationToken ct)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct);
+
+        var take = Math.Clamp(limit ?? 200, 1, 1000);
+        var trimmedSearch = string.IsNullOrWhiteSpace(search) ? null : search.Trim();
+
+        var sql = $"""
+            SELECT TOP ({take})
+                f.Id, f.TransferUid, f.ReferenceNo, f.TransferType, f.Status,
+                f.FromLocationId, f.FromLocationName, f.ToLocationId, f.ToLocationName,
+                f.TeamId, f.TeamName, f.DestinationLabel, f.TransferDate,
+                f.ReleasedByUserId, f.ReleasedByName, f.ReleasedAtUtc,
+                f.ReceivedByUserId, f.ReceivedByName,
+                CAST(CASE WHEN f.ReceivedBySignature IS NOT NULL THEN 1 ELSE 0 END AS BIT) AS HasReceivedSignature,
+                f.ReceivedAtUtc, f.Remarks, f.ReceiptRemarks,
+                f.CancelledAtUtc, f.CancelledBy, f.CancelReason,
+                f.CreatedBy, f.CreatedAtUtc, f.ModifiedAtUtc,
+                (SELECT COUNT(*) FROM dbo.InvTransferFormItems li WHERE li.TransferFormId = f.Id) AS LineCount,
+                (SELECT ISNULL(SUM(li.ActualIssuedBase), 0) FROM dbo.InvTransferFormItems li WHERE li.TransferFormId = f.Id) AS TotalActualIssuedBase
+            FROM dbo.InvTransferForms f
+            WHERE (@Status IS NULL OR f.Status = @Status)
+              AND (@TransferType IS NULL OR f.TransferType = @TransferType)
+              AND (@TeamId IS NULL OR f.TeamId = @TeamId)
+              AND (@FromDate IS NULL OR f.TransferDate >= @FromDate)
+              AND (@ToDate IS NULL OR f.TransferDate <= @ToDate)
+              AND (
+                  @Search IS NULL
+                  OR f.ReferenceNo LIKE @SearchLike
+                  OR f.DestinationLabel LIKE @SearchLike
+                  OR ISNULL(f.TeamName, N'') LIKE @SearchLike
+                  OR f.ReleasedByName LIKE @SearchLike
+                  OR ISNULL(f.ReceivedByName, N'') LIKE @SearchLike
+                  OR ISNULL(f.Remarks, N'') LIKE @SearchLike
+              )
+            ORDER BY CASE f.Status WHEN 'PENDING_RECEIPT' THEN 0 WHEN 'RECEIVED' THEN 1 ELSE 2 END,
+                     f.TransferDate DESC, f.Id DESC;
+            """;
+
+        return (await conn.QueryAsync<InvTransferFormDto>(new CommandDefinition(sql, new
+        {
+            Status = string.IsNullOrWhiteSpace(status) ? null : status.Trim().ToUpperInvariant(),
+            TransferType = string.IsNullOrWhiteSpace(transferType) ? null : transferType.Trim().ToUpperInvariant(),
+            TeamId = teamId,
+            FromDate = fromDate?.Date,
+            ToDate = toDate?.Date,
+            Search = trimmedSearch,
+            SearchLike = trimmedSearch is null ? null : $"%{trimmedSearch}%"
+        }, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct))).AsList();
+    }
+
+    public async Task<InvTransferFormDto?> GetTransferFormAsync(string idOrUid, CancellationToken ct)
+    {
+        var clean = idOrUid?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(clean))
+        {
+            return null;
+        }
+
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct);
+
+        var numericId = long.TryParse(clean, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) && parsed > 0
+            ? parsed
+            : (long?)null;
+
+        const string headerSql = """
+            SELECT
+                f.Id, f.TransferUid, f.ReferenceNo, f.TransferType, f.Status,
+                f.FromLocationId, f.FromLocationName, f.ToLocationId, f.ToLocationName,
+                f.TeamId, f.TeamName, f.DestinationLabel, f.TransferDate,
+                f.ReleasedByUserId, f.ReleasedByName, f.ReleasedBySignature, f.ReleasedAtUtc,
+                f.ReceivedByUserId, f.ReceivedByName, f.ReceivedBySignature,
+                CAST(CASE WHEN f.ReceivedBySignature IS NOT NULL THEN 1 ELSE 0 END AS BIT) AS HasReceivedSignature,
+                f.ReceivedAtUtc, f.Remarks, f.ReceiptRemarks,
+                f.CancelledAtUtc, f.CancelledBy, f.CancelReason,
+                f.CreatedBy, f.CreatedAtUtc, f.ModifiedAtUtc
+            FROM dbo.InvTransferForms f
+            WHERE (@NumId IS NOT NULL AND f.Id = @NumId)
+               OR f.TransferUid = @Key
+               OR UPPER(f.ReferenceNo) = UPPER(@Key);
+            """;
+
+        var header = await conn.QueryFirstOrDefaultAsync<InvTransferFormDto>(new CommandDefinition(headerSql, new
+        {
+            NumId = numericId,
+            Key = clean
+        }, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+
+        if (header is null)
+        {
+            return null;
+        }
+
+        const string itemsSql = """
+            SELECT
+                li.Id, li.TransferFormId, li.TransferUid, li.TeamId, li.[LineNo],
+                li.ItemId, li.ItemSkuCode, li.ItemDisplayName, li.Uom, i.ConsumeUnit,
+                li.RequestedQty, li.ActualIssuedQty, li.ActualIssuedBase,
+                li.SerialNumbersJson, li.Remarks
+            FROM dbo.InvTransferFormItems li
+            INNER JOIN dbo.InvItems i ON li.ItemId = i.Id
+            WHERE li.TransferFormId = @FormId
+            ORDER BY li.[LineNo] ASC, li.Id ASC;
+            """;
+
+        var rawRows = (await conn.QueryAsync<(
+            long Id, long TransferFormId, string TransferUid, int? TeamId, int LineNo,
+            int ItemId, string ItemSkuCode, string ItemDisplayName, string Uom, string ConsumeUnit,
+            decimal RequestedQty, decimal ActualIssuedQty, decimal ActualIssuedBase,
+            string? SerialNumbersJson, string? Remarks)>(
+            new CommandDefinition(itemsSql, new { FormId = header.Id }, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct))).AsList();
+
+        var items = new List<InvTransferFormItemDto>(rawRows.Count);
+        foreach (var r in rawRows)
+        {
+            items.Add(new InvTransferFormItemDto
+            {
+                Id = r.Id,
+                TransferFormId = r.TransferFormId,
+                TransferUid = r.TransferUid,
+                TeamId = r.TeamId,
+                LineNo = r.LineNo,
+                ItemId = r.ItemId,
+                ItemSkuCode = r.ItemSkuCode,
+                ItemDisplayName = r.ItemDisplayName,
+                Uom = r.Uom,
+                ConsumeUnit = r.ConsumeUnit,
+                RequestedQty = r.RequestedQty,
+                ActualIssuedQty = r.ActualIssuedQty,
+                ActualIssuedBase = r.ActualIssuedBase,
+                SerialNumbers = ParseSerialJson(r.SerialNumbersJson),
+                Remarks = r.Remarks
+            });
+        }
+
+        header.Items = items;
+        header.LineCount = items.Count;
+        header.TotalActualIssuedBase = items.Sum(x => x.ActualIssuedBase);
+        return header;
+    }
+
+    public async Task<InvTransferFormDto> CreateTransferFormAsync(CreateTransferFormRequest req, InventoryActorContext actor, CancellationToken ct)
+    {
+        if (req.Lines is null || req.Lines.Count == 0)
+        {
+            throw new InventoryOperationException(400, "EMPTY_LINES", "At least one material line is required.");
+        }
+
+        var transferType = NormalizeAllowed(req.TransferType, AllowedTransferTypes, "ISSUE_TO_TEAM", "TransferType");
+        if (transferType is "ISSUE_TO_TEAM" or "RETURN_TO_WAREHOUSE" && (!req.TeamId.HasValue || req.TeamId.Value <= 0))
+        {
+            throw new InventoryOperationException(400, "INVALID_TEAM", "TeamId is required for team transfers and returns.");
+        }
+        if (transferType == "SITE_OUT" && string.IsNullOrWhiteSpace(req.DestinationLabel))
+        {
+            throw new InventoryOperationException(400, "DESTINATION_REQUIRED", "DestinationLabel (Project / Site) is required for Site Out transfers.");
+        }
+
+        var hasIssuedPositive = false;
+        foreach (var l in req.Lines)
+        {
+            if (l.ItemId <= 0)
+            {
+                throw new InventoryOperationException(400, "INVALID_ITEM", "Every transfer line requires a valid ItemId.");
+            }
+            var serials = NormalizeSerialList(l.SerialNumbers);
+            var reqQty = l.RequestedQty;
+            var actualQty = l.ActualIssuedQty ?? (l.RequestedQty > 0 ? l.RequestedQty : serials.Count);
+            if (reqQty < 0 || actualQty < 0)
+            {
+                throw new InventoryOperationException(400, "NEGATIVE_QTY", "Requested and Actual Issued quantities cannot be negative.");
+            }
+            if (actualQty > 0)
+            {
+                hasIssuedPositive = true;
+            }
+        }
+        if (!hasIssuedPositive)
+        {
+            throw new InventoryOperationException(400, "ZERO_ISSUED", "At least one line must have ActualIssuedQty greater than zero.");
+        }
+
+        var manilaNow = DateTime.UtcNow.AddHours(8);
+        var transferDate = (req.TransferDate?.Date ?? manilaNow.Date);
+        var releasedByName = TrimOrNull(req.ReleasedByName, 150) ?? actor.FullName ?? actor.Email ?? "Warehouse";
+        var transferUid = Guid.NewGuid().ToString("D");
+
+        await using var conn = _db.CreateWriteConnection();
+        await conn.OpenAsync(ct);
+        await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+
+        await AcquireTransferSeqLockAsync(conn, tx, ct);
+
+        LocationRow fromLoc;
+        LocationRow? toLoc = null;
+        int? teamId = null;
+        string? teamName = null;
+
+        if (transferType == "ISSUE_TO_TEAM")
+        {
+            fromLoc = (req.SourceLocationId.HasValue
+                ? await LoadLocationAsync(conn, tx, req.SourceLocationId.Value, ct)
+                : await LoadLocationByCodeAsync(conn, tx, "MAIN_WAREHOUSE", ct))
+                ?? throw new InventoryOperationException(404, "LOCATION_NOT_FOUND", "Source warehouse location not found.");
+            toLoc = await EnsureTeamVanLocationTxAsync(conn, tx, req.TeamId!.Value, ct);
+            teamId = req.TeamId!.Value;
+            teamName = await LoadTeamNameAsync(conn, tx, teamId.Value, ct);
+        }
+        else if (transferType == "RETURN_TO_WAREHOUSE")
+        {
+            fromLoc = await EnsureTeamVanLocationTxAsync(conn, tx, req.TeamId!.Value, ct);
+            toLoc = (req.DestinationLocationId.HasValue
+                ? await LoadLocationAsync(conn, tx, req.DestinationLocationId.Value, ct)
+                : await LoadLocationByCodeAsync(conn, tx, "MAIN_WAREHOUSE", ct))
+                ?? throw new InventoryOperationException(404, "LOCATION_NOT_FOUND", "Destination warehouse location not found.");
+            teamId = req.TeamId!.Value;
+            teamName = await LoadTeamNameAsync(conn, tx, teamId.Value, ct);
+        }
+        else // SITE_OUT
+        {
+            fromLoc = (req.SourceLocationId.HasValue
+                ? await LoadLocationAsync(conn, tx, req.SourceLocationId.Value, ct)
+                : await LoadLocationByCodeAsync(conn, tx, "MAIN_WAREHOUSE", ct))
+                ?? throw new InventoryOperationException(404, "LOCATION_NOT_FOUND", "Source warehouse location not found.");
+        }
+
+        var destinationLabel = TrimOrNull(req.DestinationLabel, 200) ?? toLoc?.Name ?? "Field Site";
+        var refNo = !string.IsNullOrWhiteSpace(req.ReferenceNo)
+            ? TrimOrNull(req.ReferenceNo, 32)!
+            : await GenerateNextMtfReferenceNoAsync(conn, tx, transferDate.Year, ct);
+
+        var immediateReceipt = req.ImmediateReceipt || transferType != "ISSUE_TO_TEAM";
+        var initialStatus = immediateReceipt ? "RECEIVED" : "PENDING_RECEIPT";
+        var receivedByName = immediateReceipt
+            ? (TrimOrNull(req.ReceivedByName, 150) ?? (transferType == "RETURN_TO_WAREHOUSE" ? releasedByName : null))
+            : null;
+        var receivedBySig = immediateReceipt ? TrimOrNull(req.ReceivedBySignature, 700000) : null;
+        DateTime? receivedAtUtc = immediateReceipt ? DateTime.UtcNow : null;
+
+        long formId;
+        try
+        {
+            formId = await conn.ExecuteScalarAsync<long>(new CommandDefinition("""
+                INSERT INTO dbo.InvTransferForms (
+                    TransferUid, ReferenceNo, TransferType, Status,
+                    FromLocationId, FromLocationName, ToLocationId, ToLocationName,
+                    TeamId, TeamName, DestinationLabel, TransferDate,
+                    ReleasedByUserId, ReleasedByName, ReleasedBySignature,
+                    ReceivedByUserId, ReceivedByName, ReceivedBySignature, ReceivedAtUtc,
+                    Remarks, CreatedBy
+                )
+                OUTPUT INSERTED.Id
+                VALUES (
+                    @TransferUid, @ReferenceNo, @TransferType, @Status,
+                    @FromLocationId, @FromLocationName, @ToLocationId, @ToLocationName,
+                    @TeamId, @TeamName, @DestinationLabel, @TransferDate,
+                    @ReleasedByUserId, @ReleasedByName, @ReleasedBySignature,
+                    @ReceivedByUserId, @ReceivedByName, @ReceivedBySignature, @ReceivedAtUtc,
+                    @Remarks, @CreatedBy
+                );
+                """, new
+            {
+                TransferUid = transferUid,
+                ReferenceNo = refNo,
+                TransferType = transferType,
+                Status = initialStatus,
+                FromLocationId = fromLoc.Id,
+                FromLocationName = fromLoc.Name,
+                ToLocationId = toLoc?.Id,
+                ToLocationName = toLoc?.Name,
+                TeamId = teamId,
+                TeamName = teamName,
+                DestinationLabel = destinationLabel,
+                TransferDate = transferDate,
+                ReleasedByUserId = actor.UserId,
+                ReleasedByName = releasedByName,
+                ReleasedBySignature = TrimOrNull(req.ReleasedBySignature, 700000),
+                ReceivedByUserId = immediateReceipt && transferType == "RETURN_TO_WAREHOUSE" ? actor.UserId : (int?)null,
+                ReceivedByName = receivedByName,
+                ReceivedBySignature = receivedBySig,
+                ReceivedAtUtc = receivedAtUtc,
+                Remarks = TrimOrNull(req.Remarks, 500),
+                CreatedBy = actor.Email ?? actor.FullName ?? "admin"
+            }, transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+        }
+        catch (SqlException ex) when (ex.Number is 2601 or 2627)
+        {
+            throw new InventoryOperationException(409, "DUPLICATE_TRANSFER_REF", $"Transfer reference '{refNo}' already exists.");
+        }
+
+        var lineNo = 1;
+        var totalSerials = 0;
+        foreach (var line in req.Lines)
+        {
+            var item = await LoadItemMetaLockedAsync(conn, tx, line.ItemId, ct)
+                ?? throw new InventoryOperationException(404, "ITEM_NOT_FOUND", $"Item #{line.ItemId} not found.");
+
+            var serials = NormalizeSerialList(line.SerialNumbers);
+            var uom = NormalizeUnit(line.Unit, item.ConsumeUnit);
+            var actualIssuedQty = line.ActualIssuedQty ?? (line.RequestedQty > 0 ? line.RequestedQty : serials.Count);
+            var requestedQty = line.RequestedQty > 0 ? line.RequestedQty : actualIssuedQty;
+            var actualIssuedBase = ToBaseQuantity(actualIssuedQty, uom, item);
+
+            if (serials.Count > 0 && actualIssuedBase != serials.Count)
+            {
+                throw new InventoryOperationException(400, "SERIAL_COUNT_MISMATCH",
+                    $"Provided {serials.Count} serial numbers for {item.DisplayName}, expected {actualIssuedBase}.");
+            }
+
+            if (actualIssuedBase > 0)
+            {
+                var srcBal = await EnsureBalanceRowLockedAsync(conn, tx, fromLoc.Id, fromLoc.TeamId, item.Id, ct);
+                if (transferType is "ISSUE_TO_TEAM" or "SITE_OUT" && srcBal.QtyOnHandBase < actualIssuedBase)
+                {
+                    throw new InventoryOperationException(409, "INSUFFICIENT_WAREHOUSE_STOCK",
+                        $"Insufficient stock in {fromLoc.Name} for {item.DisplayName}: available {srcBal.QtyOnHandBase} {item.ConsumeUnit}, requested {actualIssuedBase} {item.ConsumeUnit}.");
+                }
+
+                await conn.ExecuteAsync(new CommandDefinition("""
+                    UPDATE dbo.InvStockBalances
+                    SET QtyOnHandBase = QtyOnHandBase - @QtyBase, LastMovementAtUtc = SYSUTCDATETIME(), ModifiedAtUtc = SYSUTCDATETIME()
+                    WHERE Id = @Id;
+                    """, new { srcBal.Id, QtyBase = actualIssuedBase },
+                    transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+
+                BalanceRow? dstBal = null;
+                if (toLoc is not null)
+                {
+                    dstBal = await EnsureBalanceRowLockedAsync(conn, tx, toLoc.Id, toLoc.TeamId, item.Id, ct);
+                    await conn.ExecuteAsync(new CommandDefinition("""
+                        UPDATE dbo.InvStockBalances
+                        SET QtyOnHandBase = QtyOnHandBase + @QtyBase,
+                            TotalStockInBase = TotalStockInBase + CASE WHEN @IsTeamIssue = 1 THEN @QtyBase ELSE 0 END,
+                            TeamId = COALESCE(TeamId, @TeamId),
+                            LastMovementAtUtc = SYSUTCDATETIME(),
+                            ModifiedAtUtc = SYSUTCDATETIME()
+                        WHERE Id = @Id;
+                        """, new
+                    {
+                        dstBal.Id,
+                        QtyBase = actualIssuedBase,
+                        IsTeamIssue = transferType == "ISSUE_TO_TEAM" ? 1 : 0,
+                        TeamId = toLoc.TeamId
+                    }, transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+                }
+
+                var moveRemarks = BuildTransferMoveRemarks(line.Remarks, req.Remarks, destinationLabel, serials);
+                if (serials.Count > 0)
+                {
+                    var runningFrom = srcBal.QtyOnHandBase;
+                    var runningTo = dstBal?.QtyOnHandBase ?? 0m;
+                    foreach (var sn in serials)
+                    {
+                        if (transferType == "ISSUE_TO_TEAM")
+                        {
+                            await IssueSerialToTeamTxAsync(conn, tx, item.Id, sn, fromLoc.Id, toLoc!.Id, teamId!.Value, actor, ct);
+                        }
+                        else if (transferType == "RETURN_TO_WAREHOUSE")
+                        {
+                            await ReturnSerialToWarehouseTxAsync(conn, tx, item.Id, sn, toLoc!.Id, actor, ct);
+                        }
+                        runningFrom -= 1m;
+                        runningTo += 1m;
+                        await InsertMovementTxAsync(
+                            conn, tx, transferType, item.Id, fromLoc.Id, toLoc?.Id,
+                            1m, 1m, "PCS", "MTF", refNo, null, sn,
+                            hasVariance: runningFrom < 0 && transferType == "RETURN_TO_WAREHOUSE",
+                            varianceReason: runningFrom < 0 && transferType == "RETURN_TO_WAREHOUSE" ? "Negative team van balance after return" : null,
+                            remarks: moveRemarks, actor, ct,
+                            balanceAfterFromBase: runningFrom,
+                            balanceAfterToBase: toLoc is not null ? runningTo : null);
+                        totalSerials++;
+                    }
+                }
+                else
+                {
+                    var afterFrom = srcBal.QtyOnHandBase - actualIssuedBase;
+                    var afterTo = dstBal is not null ? dstBal.QtyOnHandBase + actualIssuedBase : (decimal?)null;
+                    await InsertMovementTxAsync(
+                        conn, tx, transferType, item.Id, fromLoc.Id, toLoc?.Id,
+                        actualIssuedBase, actualIssuedQty, uom, "MTF", refNo, null, null,
+                        hasVariance: afterFrom < 0 && transferType == "RETURN_TO_WAREHOUSE",
+                        varianceReason: afterFrom < 0 && transferType == "RETURN_TO_WAREHOUSE" ? "Negative team van balance after return" : null,
+                        remarks: moveRemarks, actor, ct,
+                        balanceAfterFromBase: afterFrom,
+                        balanceAfterToBase: afterTo);
+                }
+            }
+
+            var serialsJson = serials.Count > 0 ? System.Text.Json.JsonSerializer.Serialize(serials) : null;
+            await conn.ExecuteAsync(new CommandDefinition("""
+                INSERT INTO dbo.InvTransferFormItems (
+                    TransferFormId, TransferUid, TeamId, [LineNo],
+                    ItemId, ItemSkuCode, ItemDisplayName, Uom,
+                    RequestedQty, ActualIssuedQty, ActualIssuedBase, SerialNumbersJson, Remarks
+                )
+                VALUES (
+                    @TransferFormId, @TransferUid, @TeamId, @LineNo,
+                    @ItemId, @ItemSkuCode, @ItemDisplayName, @Uom,
+                    @RequestedQty, @ActualIssuedQty, @ActualIssuedBase, @SerialNumbersJson, @Remarks
+                );
+                """, new
+            {
+                TransferFormId = formId,
+                TransferUid = transferUid,
+                TeamId = teamId,
+                LineNo = lineNo,
+                ItemId = item.Id,
+                ItemSkuCode = item.SkuCode,
+                ItemDisplayName = item.DisplayName,
+                Uom = uom,
+                RequestedQty = requestedQty,
+                ActualIssuedQty = actualIssuedQty,
+                ActualIssuedBase = actualIssuedBase,
+                SerialNumbersJson = serialsJson,
+                Remarks = TrimOrNull(line.Remarks, 300)
+            }, transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+
+            lineNo++;
+        }
+
+        await tx.CommitAsync(ct);
+        await EvictCachesAsync(evictJobOrders: false, evictServiceOrders: false, ct);
+        await WriteAuditAsync("InvTransferForms", refNo, destinationLabel, transferType, actor, new { formId, refNo, transferType, lines = req.Lines.Count, totalSerials }, ct);
+
+        return (await GetTransferFormAsync(transferUid, ct))!;
+    }
+
+    public async Task<InvTransferFormDto> AcknowledgeTransferFormAsync(
+        string idOrUid,
+        AcknowledgeTransferFormRequest req,
+        InventoryActorContext actor,
+        CancellationToken ct)
+    {
+        var clean = idOrUid?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(clean))
+        {
+            throw new InventoryOperationException(400, "INVALID_TRANSFER_ID", "Transfer ID or UID is required.");
+        }
+
+        await using var conn = _db.CreateWriteConnection();
+        await conn.OpenAsync(ct);
+        await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+
+        var numericId = long.TryParse(clean, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) && parsed > 0
+            ? parsed
+            : (long?)null;
+
+        var existing = await conn.QueryFirstOrDefaultAsync<(long Id, string TransferUid, string ReferenceNo, string Status, int? TeamId)>(new CommandDefinition("""
+            SELECT TOP 1 Id, TransferUid, ReferenceNo, Status, TeamId
+            FROM dbo.InvTransferForms WITH (UPDLOCK, HOLDLOCK)
+            WHERE (@NumId IS NOT NULL AND Id = @NumId)
+               OR TransferUid = @Key
+               OR UPPER(ReferenceNo) = UPPER(@Key);
+            """, new { NumId = numericId, Key = clean }, transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+
+        if (existing == default)
+        {
+            throw new InventoryOperationException(404, "TRANSFER_NOT_FOUND", $"Transfer form '{clean}' not found.");
+        }
+
+        if (existing.Status == "CANCELLED")
+        {
+            throw new InventoryOperationException(409, "TRANSFER_CANCELLED", $"Transfer form {existing.ReferenceNo} has been cancelled and cannot be signed.");
+        }
+
+        if (existing.Status == "RECEIVED")
+        {
+            await tx.CommitAsync(ct);
+            return (await GetTransferFormAsync(existing.TransferUid, ct))!;
+        }
+
+        var receivedByName = TrimOrNull(req.ReceivedByName, 150) ?? actor.FullName ?? actor.Email ?? "Technician";
+        var receivedByUserId = req.ReceivedByUserId ?? actor.UserId;
+        var signature = TrimOrNull(req.ReceivedBySignature, 700000);
+        var remarks = TrimOrNull(req.Remarks, 500);
+
+        await conn.ExecuteAsync(new CommandDefinition("""
+            UPDATE dbo.InvTransferForms
+            SET Status = 'RECEIVED',
+                ReceivedByUserId = COALESCE(@ReceivedByUserId, ReceivedByUserId),
+                ReceivedByName = @ReceivedByName,
+                ReceivedBySignature = COALESCE(@ReceivedBySignature, ReceivedBySignature),
+                ReceivedAtUtc = SYSUTCDATETIME(),
+                ReceiptRemarks = COALESCE(@ReceiptRemarks, ReceiptRemarks),
+                ModifiedAtUtc = SYSUTCDATETIME()
+            WHERE Id = @Id;
+            """, new
+        {
+            existing.Id,
+            ReceivedByUserId = receivedByUserId,
+            ReceivedByName = receivedByName,
+            ReceivedBySignature = signature,
+            ReceiptRemarks = remarks
+        }, transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+
+        await tx.CommitAsync(ct);
+        await EvictCachesAsync(evictJobOrders: false, evictServiceOrders: false, ct);
+        await WriteAuditAsync("InvTransferForms", existing.ReferenceNo, existing.TransferUid, "ACKNOWLEDGE", actor, new { receivedByName, hasSignature = !string.IsNullOrWhiteSpace(signature) }, ct);
+
+        return (await GetTransferFormAsync(existing.TransferUid, ct))!;
+    }
+
+    public async Task<InvTransferFormDto> CancelTransferFormAsync(
+        long id,
+        CancelTransferFormRequest? req,
+        InventoryActorContext actor,
+        CancellationToken ct)
+    {
+        await using var conn = _db.CreateWriteConnection();
+        await conn.OpenAsync(ct);
+        await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+
+        var form = await conn.QueryFirstOrDefaultAsync<(
+            long Id, string TransferUid, string ReferenceNo, string TransferType, string Status,
+            int FromLocationId, int? ToLocationId, int? TeamId)>(new CommandDefinition("""
+            SELECT Id, TransferUid, ReferenceNo, TransferType, Status, FromLocationId, ToLocationId, TeamId
+            FROM dbo.InvTransferForms WITH (UPDLOCK, HOLDLOCK)
+            WHERE Id = @Id;
+            """, new { Id = id }, transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+
+        if (form == default)
+        {
+            throw new InventoryOperationException(404, "TRANSFER_NOT_FOUND", $"Transfer form #{id} not found.");
+        }
+
+        if (form.Status == "CANCELLED")
+        {
+            throw new InventoryOperationException(409, "ALREADY_CANCELLED", $"Transfer form {form.ReferenceNo} is already cancelled.");
+        }
+
+        var lines = (await conn.QueryAsync<(int ItemId, string Uom, decimal ActualIssuedQty, decimal ActualIssuedBase, string? SerialNumbersJson)>(new CommandDefinition("""
+            SELECT ItemId, Uom, ActualIssuedQty, ActualIssuedBase, SerialNumbersJson
+            FROM dbo.InvTransferFormItems WITH (UPDLOCK, HOLDLOCK)
+            WHERE TransferFormId = @FormId AND ActualIssuedBase > 0
+            ORDER BY [LineNo] ASC, Id ASC;
+            """, new { FormId = id }, transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct))).AsList();
+
+        var reason = TrimOrNull(req?.Reason, 500) ?? $"Cancelled {form.ReferenceNo}";
+
+        foreach (var line in lines)
+        {
+            var serials = ParseSerialJson(line.SerialNumbersJson);
+            if (form.TransferType == "ISSUE_TO_TEAM")
+            {
+                var vanBal = await EnsureBalanceRowLockedAsync(conn, tx, form.ToLocationId!.Value, form.TeamId, line.ItemId, ct);
+                var whBal = await EnsureBalanceRowLockedAsync(conn, tx, form.FromLocationId, null, line.ItemId, ct);
+                var newVan = vanBal.QtyOnHandBase - line.ActualIssuedBase;
+                var newWh = whBal.QtyOnHandBase + line.ActualIssuedBase;
+
+                await conn.ExecuteAsync(new CommandDefinition("""
+                    UPDATE dbo.InvStockBalances SET QtyOnHandBase = @NewVan, LastMovementAtUtc = SYSUTCDATETIME(), ModifiedAtUtc = SYSUTCDATETIME() WHERE Id = @VanId;
+                    UPDATE dbo.InvStockBalances SET QtyOnHandBase = @NewWh, LastMovementAtUtc = SYSUTCDATETIME(), ModifiedAtUtc = SYSUTCDATETIME() WHERE Id = @WhId;
+                    """, new { VanId = vanBal.Id, NewVan = newVan, WhId = whBal.Id, NewWh = newWh },
+                    transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+
+                if (serials.Count > 0)
+                {
+                    var rVan = vanBal.QtyOnHandBase;
+                    var rWh = whBal.QtyOnHandBase;
+                    foreach (var sn in serials)
+                    {
+                        await RevertCancelledIssuedSerialTxAsync(conn, tx, sn, form.ReferenceNo, form.FromLocationId, actor, ct);
+                        rVan -= 1m;
+                        rWh += 1m;
+                        await InsertMovementTxAsync(
+                            conn, tx, "TRANSFER_REVERSAL", line.ItemId, form.ToLocationId, form.FromLocationId,
+                            1m, 1m, "PCS", "MTF_CANCEL", form.ReferenceNo, null, sn,
+                            hasVariance: rVan < 0, varianceReason: rVan < 0 ? "Negative van balance after MTF cancellation" : null,
+                            remarks: reason, actor, ct,
+                            balanceAfterFromBase: rVan, balanceAfterToBase: rWh);
+                    }
+                }
+                else
+                {
+                    await InsertMovementTxAsync(
+                        conn, tx, "TRANSFER_REVERSAL", line.ItemId, form.ToLocationId, form.FromLocationId,
+                        line.ActualIssuedBase, line.ActualIssuedQty, line.Uom, "MTF_CANCEL", form.ReferenceNo, null, null,
+                        hasVariance: newVan < 0, varianceReason: newVan < 0 ? "Negative van balance after MTF cancellation" : null,
+                        remarks: reason, actor, ct,
+                        balanceAfterFromBase: newVan, balanceAfterToBase: newWh);
+                }
+            }
+            else if (form.TransferType == "SITE_OUT")
+            {
+                var whBal = await EnsureBalanceRowLockedAsync(conn, tx, form.FromLocationId, null, line.ItemId, ct);
+                var newWh = whBal.QtyOnHandBase + line.ActualIssuedBase;
+                await conn.ExecuteAsync(new CommandDefinition("""
+                    UPDATE dbo.InvStockBalances SET QtyOnHandBase = @NewWh, LastMovementAtUtc = SYSUTCDATETIME(), ModifiedAtUtc = SYSUTCDATETIME() WHERE Id = @WhId;
+                    """, new { WhId = whBal.Id, NewWh = newWh },
+                    transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+
+                await InsertMovementTxAsync(
+                    conn, tx, "TRANSFER_REVERSAL", line.ItemId, null, form.FromLocationId,
+                    line.ActualIssuedBase, line.ActualIssuedQty, line.Uom, "MTF_CANCEL", form.ReferenceNo, null, null,
+                    hasVariance: false, varianceReason: null, remarks: reason, actor, ct,
+                    balanceAfterFromBase: null, balanceAfterToBase: newWh);
+            }
+            else // RETURN_TO_WAREHOUSE reversal
+            {
+                var whBal = await EnsureBalanceRowLockedAsync(conn, tx, form.ToLocationId!.Value, null, line.ItemId, ct);
+                var vanBal = await EnsureBalanceRowLockedAsync(conn, tx, form.FromLocationId, form.TeamId, line.ItemId, ct);
+                var newWh = whBal.QtyOnHandBase - line.ActualIssuedBase;
+                var newVan = vanBal.QtyOnHandBase + line.ActualIssuedBase;
+
+                await conn.ExecuteAsync(new CommandDefinition("""
+                    UPDATE dbo.InvStockBalances SET QtyOnHandBase = @NewWh, LastMovementAtUtc = SYSUTCDATETIME(), ModifiedAtUtc = SYSUTCDATETIME() WHERE Id = @WhId;
+                    UPDATE dbo.InvStockBalances SET QtyOnHandBase = @NewVan, LastMovementAtUtc = SYSUTCDATETIME(), ModifiedAtUtc = SYSUTCDATETIME() WHERE Id = @VanId;
+                    """, new { WhId = whBal.Id, NewWh = newWh, VanId = vanBal.Id, NewVan = newVan },
+                    transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+
+                if (serials.Count > 0 && form.TeamId.HasValue)
+                {
+                    var rWh = whBal.QtyOnHandBase;
+                    var rVan = vanBal.QtyOnHandBase;
+                    foreach (var sn in serials)
+                    {
+                        await IssueSerialToTeamTxAsync(conn, tx, line.ItemId, sn, form.ToLocationId.Value, form.FromLocationId, form.TeamId.Value, actor, ct);
+                        rWh -= 1m;
+                        rVan += 1m;
+                        await InsertMovementTxAsync(
+                            conn, tx, "TRANSFER_REVERSAL", line.ItemId, form.ToLocationId, form.FromLocationId,
+                            1m, 1m, "PCS", "MTF_CANCEL", form.ReferenceNo, null, sn,
+                            hasVariance: newWh < 0, varianceReason: newWh < 0 ? "Negative warehouse balance after return reversal" : null,
+                            remarks: reason, actor, ct,
+                            balanceAfterFromBase: rWh, balanceAfterToBase: rVan);
+                    }
+                }
+                else
+                {
+                    await InsertMovementTxAsync(
+                        conn, tx, "TRANSFER_REVERSAL", line.ItemId, form.ToLocationId, form.FromLocationId,
+                        line.ActualIssuedBase, line.ActualIssuedQty, line.Uom, "MTF_CANCEL", form.ReferenceNo, null, null,
+                        hasVariance: newWh < 0, varianceReason: newWh < 0 ? "Negative warehouse balance after return reversal" : null,
+                        remarks: reason, actor, ct,
+                        balanceAfterFromBase: newWh, balanceAfterToBase: newVan);
+                }
+            }
+        }
+
+        await conn.ExecuteAsync(new CommandDefinition("""
+            UPDATE dbo.InvTransferForms
+            SET Status = 'CANCELLED',
+                CancelledAtUtc = SYSUTCDATETIME(),
+                CancelledBy = @Actor,
+                CancelReason = @Reason,
+                ModifiedAtUtc = SYSUTCDATETIME()
+            WHERE Id = @Id;
+            """, new { Id = id, Actor = actor.Email ?? actor.FullName ?? "admin", Reason = reason },
+            transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+
+        await tx.CommitAsync(ct);
+        await EvictCachesAsync(evictJobOrders: false, evictServiceOrders: false, ct);
+        await WriteAuditAsync("InvTransferForms", form.ReferenceNo, form.TransferUid, "CANCEL", actor, new { reason }, ct);
+
+        return (await GetTransferFormAsync(form.TransferUid, ct))!;
     }
 
     // -------------------------------------------------------------------------
@@ -1383,12 +2085,25 @@ public sealed class InventoryService
                 m.FromLocationId, fl.Name AS FromLocationName, m.ToLocationId, tl.Name AS ToLocationName,
                 m.QuantityBase, m.QuantityInput, m.InputUnit, m.ReferenceType, m.ReferenceId,
                 m.SupplierId, sup.Name AS SupplierName, m.SerialNumber, m.HasVariance, m.VarianceReason,
-                m.Remarks, m.ActorUserId, m.ActorEmail, m.[Source], m.OccurredAtUtc
+                m.Remarks, m.ActorUserId, m.ActorEmail, m.[Source], m.OccurredAtUtc,
+                m.BalanceAfterFromBase, m.BalanceAfterToBase,
+                CASE WHEN m.FromLocationId IS NULL AND m.ToLocationId IS NOT NULL THEN m.QuantityBase
+                     WHEN m.MovementType IN ('RETURN_TO_WAREHOUSE', 'TRANSFER_REVERSAL') THEN m.QuantityBase
+                     ELSE 0 END AS InQtyBase,
+                CASE WHEN m.FromLocationId IS NOT NULL AND m.ToLocationId IS NULL THEN m.QuantityBase
+                     WHEN m.MovementType IN ('ISSUE_TO_TEAM', 'DEFECTIVE_WRITE_OFF') THEN m.QuantityBase
+                     ELSE 0 END AS OutQtyBase,
+                CASE WHEN m.FromLocationId IS NOT NULL AND m.ToLocationId IS NULL THEN m.BalanceAfterFromBase
+                     WHEN m.FromLocationId IS NULL AND m.ToLocationId IS NOT NULL THEN m.BalanceAfterToBase
+                     WHEN m.MovementType IN ('ISSUE_TO_TEAM', 'DEFECTIVE_WRITE_OFF') THEN m.BalanceAfterFromBase
+                     ELSE m.BalanceAfterToBase END AS RunningBalanceBase,
+                tf.Id AS TransferFormId
             FROM dbo.InvStockMovements m
             INNER JOIN dbo.InvItems i ON m.ItemId = i.Id
             LEFT JOIN dbo.InvLocations fl ON m.FromLocationId = fl.Id
             LEFT JOIN dbo.InvLocations tl ON m.ToLocationId = tl.Id
             LEFT JOIN dbo.InvSuppliers sup ON m.SupplierId = sup.Id
+            LEFT JOIN dbo.InvTransferForms tf ON m.ReferenceType IN ('MTF', 'MTF_CANCEL') AND m.ReferenceId = tf.ReferenceNo
             WHERE UPPER(m.SerialNumber) = UPPER(@SerialNumber)
             ORDER BY m.OccurredAtUtc DESC, m.Id DESC;
             """, new { SerialNumber = sn }, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct))).AsList();
@@ -1532,7 +2247,8 @@ public sealed class InventoryService
             await InsertMovementTxAsync(
                 conn, tx, "RETURN_TO_WAREHOUSE", unit.ItemId, unit.CurrentLocationId, wh.Id,
                 1m, 1m, "PCS", "PULLOUT_INSPECT", unit.LastOrderId?.ToString(CultureInfo.InvariantCulture) ?? unit.SerialNumber,
-                null, unit.SerialNumber, false, null, req.Notes ?? "Pullout inspected GOOD -> restocked to Main Warehouse", actor, ct);
+                null, unit.SerialNumber, false, null, req.Notes ?? "Pullout inspected GOOD -> restocked to Main Warehouse", actor, ct,
+                balanceAfterFromBase: null, balanceAfterToBase: bal.QtyOnHandBase + 1m);
         }
         else
         {
@@ -1584,7 +2300,8 @@ public sealed class InventoryService
             await InsertMovementTxAsync(
                 conn, tx, "DEFECTIVE_WRITE_OFF", unit.ItemId, unit.CurrentLocationId, quarantine.Id,
                 1m, 1m, "PCS", "PULLOUT_INSPECT", unit.LastOrderId?.ToString(CultureInfo.InvariantCulture) ?? unit.SerialNumber,
-                null, unit.SerialNumber, false, null, req.Reason ?? "Pullout marked defective", actor, ct);
+                null, unit.SerialNumber, false, null, req.Reason ?? "Pullout marked defective", actor, ct,
+                balanceAfterFromBase: null, balanceAfterToBase: defBal.QtyOnHandBase + 1m);
         }
 
         await tx.CommitAsync(ct);
@@ -1840,9 +2557,11 @@ public sealed class InventoryService
             }
         }
 
+        decimal? srcAfter = null;
         if (sourceLoc is not null)
         {
             var srcBal = await EnsureBalanceRowLockedAsync(conn, tx, sourceLoc.Id, sourceLoc.TeamId, item.Id, ct);
+            srcAfter = srcBal.QtyOnHandBase - qtyBase;
             await conn.ExecuteAsync(new CommandDefinition("""
                 UPDATE dbo.InvStockBalances
                 SET QtyOnHandBase = QtyOnHandBase - @QtyBase, LastMovementAtUtc = SYSUTCDATETIME(), ModifiedAtUtc = SYSUTCDATETIME()
@@ -1850,9 +2569,11 @@ public sealed class InventoryService
                 """, new { srcBal.Id, QtyBase = qtyBase }, transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
         }
 
+        decimal? qAfter = null;
         if (quarantine is not null)
         {
             var qBal = await EnsureBalanceRowLockedAsync(conn, tx, quarantine.Id, null, item.Id, ct);
+            qAfter = qBal.QtyOnHandBase + qtyBase;
             await conn.ExecuteAsync(new CommandDefinition("""
                 UPDATE dbo.InvStockBalances
                 SET QtyOnHandBase = QtyOnHandBase + @QtyBase, LastMovementAtUtc = SYSUTCDATETIME(), ModifiedAtUtc = SYSUTCDATETIME()
@@ -1888,7 +2609,8 @@ public sealed class InventoryService
         await InsertMovementTxAsync(
             conn, tx, "DEFECTIVE_WRITE_OFF", item.Id, sourceLoc?.Id, quarantine?.Id,
             qtyBase, req.Quantity, unit, "DEFECTIVE", logId.ToString(CultureInfo.InvariantCulture),
-            null, sn, false, null, req.Reason.Trim(), actor, ct);
+            null, sn, false, null, req.Reason.Trim(), actor, ct,
+            balanceAfterFromBase: srcAfter, balanceAfterToBase: qAfter);
 
         await tx.CommitAsync(ct);
         await EvictCachesAsync(evictJobOrders: false, evictServiceOrders: false, ct);
@@ -1951,6 +2673,14 @@ public sealed class InventoryService
                     """, new { Q = current.QuantityBase, qBal.Id, WId = wBal.Id },
                     transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
 
+                await InsertMovementTxAsync(
+                    conn, tx, "STOCK_ADJUSTMENT", current.ItemId, quarantine.Id, wh.Id,
+                    current.QuantityBase, current.QuantityBase, "PCS", "DEFECTIVE_RMA", logId.ToString(CultureInfo.InvariantCulture),
+                    null, current.SerialNumber, false, null,
+                    TrimOrNull(req.ResolutionNotes, 500) ?? "Repaired defective restocked to Main Warehouse", actor, ct,
+                    balanceAfterFromBase: qBal.QtyOnHandBase - current.QuantityBase,
+                    balanceAfterToBase: wBal.QtyOnHandBase + current.QuantityBase);
+
                 if (current.SerializedUnitId.HasValue)
                 {
                     await conn.ExecuteAsync(new CommandDefinition("""
@@ -1971,6 +2701,14 @@ public sealed class InventoryService
                     UPDATE dbo.InvStockBalances SET QtyOnHandBase = QtyOnHandBase + @Q, LastMovementAtUtc = SYSUTCDATETIME(), ModifiedAtUtc = SYSUTCDATETIME() WHERE Id = @RId;
                     """, new { Q = current.QuantityBase, qBal.Id, RId = rBal.Id },
                     transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+
+                await InsertMovementTxAsync(
+                    conn, tx, "STOCK_ADJUSTMENT", current.ItemId, quarantine.Id, rma.Id,
+                    current.QuantityBase, current.QuantityBase, "PCS", "DEFECTIVE_RMA", logId.ToString(CultureInfo.InvariantCulture),
+                    null, current.SerialNumber, false, null,
+                    TrimOrNull(req.ResolutionNotes, 500) ?? "Sent defective item to vendor RMA", actor, ct,
+                    balanceAfterFromBase: qBal.QtyOnHandBase - current.QuantityBase,
+                    balanceAfterToBase: rBal.QtyOnHandBase + current.QuantityBase);
 
                 if (current.SerializedUnitId.HasValue)
                 {
@@ -2237,6 +2975,138 @@ public sealed class InventoryService
     // -------------------------------------------------------------------------
     // Monitoring, Variance & Anomaly Reports
     // -------------------------------------------------------------------------
+
+    public async Task<InvStockSummaryResponseDto> GetStockSummaryAsync(
+        int? locationId,
+        DateTime? fromUtc,
+        DateTime? toUtc,
+        int? categoryId,
+        string? search,
+        bool includeZero,
+        CancellationToken ct)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct);
+
+        var targetLoc = locationId.HasValue
+            ? await conn.QueryFirstOrDefaultAsync<(int Id, string Code, string Name, string LocationType)>(
+                new CommandDefinition("SELECT Id, Code, Name, LocationType FROM dbo.InvLocations WHERE Id = @Id;", new { Id = locationId.Value },
+                    commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct))
+            : await conn.QueryFirstOrDefaultAsync<(int Id, string Code, string Name, string LocationType)>(
+                new CommandDefinition("SELECT Id, Code, Name, LocationType FROM dbo.InvLocations WHERE Code = 'MAIN_WAREHOUSE';",
+                    commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+
+        if (targetLoc == default)
+        {
+            throw new InventoryOperationException(404, "LOCATION_NOT_FOUND", "Target location not found.");
+        }
+
+        var trimmedSearch = string.IsNullOrWhiteSpace(search) ? null : search.Trim();
+
+        const string sql = """
+            ;WITH LiveBal AS (
+                SELECT ItemId, QtyOnHandBase
+                FROM dbo.InvStockBalances
+                WHERE LocationId = @LocId
+            ),
+            AfterTo AS (
+                SELECT
+                    ItemId,
+                    SUM(CASE WHEN ToLocationId = @LocId THEN QuantityBase ELSE 0 END)
+                    - SUM(CASE WHEN FromLocationId = @LocId THEN QuantityBase ELSE 0 END) AS NetAfterTo
+                FROM dbo.InvStockMovements
+                WHERE @ToUtc IS NOT NULL
+                  AND OccurredAtUtc > @ToUtc
+                  AND (FromLocationId = @LocId OR ToLocationId = @LocId)
+                GROUP BY ItemId
+            ),
+            RangeAgg AS (
+                SELECT
+                    ItemId,
+                    SUM(CASE WHEN ToLocationId = @LocId AND MovementType IN ('STOCK_IN', 'ISSUE_TO_TEAM') THEN QuantityBase ELSE 0 END) AS TotalStockIn,
+                    SUM(CASE WHEN FromLocationId = @LocId AND MovementType IN ('ISSUE_TO_TEAM', 'SITE_OUT', 'ORDER_USAGE', 'DEFECTIVE_WRITE_OFF', 'RETURN_TO_WAREHOUSE') THEN QuantityBase ELSE 0 END) AS TotalTransferOut,
+                    SUM(CASE WHEN ToLocationId = @LocId AND MovementType IN ('RETURN_TO_WAREHOUSE', 'ORDER_USAGE_REVERSAL', 'PULLOUT_RECOVERY', 'TRANSFER_REVERSAL') THEN QuantityBase ELSE 0 END) AS TotalReturnIn,
+                    SUM(CASE WHEN ToLocationId = @LocId AND MovementType IN ('STOCK_ADJUSTMENT', 'CYCLE_COUNT_ADJUSTMENT', 'DEFECTIVE_WRITE_OFF') THEN QuantityBase ELSE 0 END)
+                    - SUM(CASE WHEN FromLocationId = @LocId AND MovementType IN ('STOCK_ADJUSTMENT', 'CYCLE_COUNT_ADJUSTMENT', 'TRANSFER_REVERSAL') THEN QuantityBase ELSE 0 END) AS OtherAdjustments
+                FROM dbo.InvStockMovements
+                WHERE (FromLocationId = @LocId OR ToLocationId = @LocId)
+                  AND MovementType <> 'OPENING_BALANCE'
+                  AND (@FromUtc IS NULL OR OccurredAtUtc >= @FromUtc)
+                  AND (@ToUtc IS NULL OR OccurredAtUtc <= @ToUtc)
+                GROUP BY ItemId
+            ),
+            Calc AS (
+                SELECT
+                    i.Id AS ItemId,
+                    i.SkuCode,
+                    i.ItemName,
+                    i.ItemDescription,
+                    i.DisplayName,
+                    i.CategoryId,
+                    c.Name AS CategoryName,
+                    i.ConsumeUnit AS Uom,
+                    i.StockUnit,
+                    i.ConversionFactor,
+                    ISNULL(ra.TotalStockIn, 0) AS TotalStockIn,
+                    ISNULL(ra.TotalTransferOut, 0) AS TotalTransferOut,
+                    ISNULL(ra.TotalReturnIn, 0) AS TotalReturnIn,
+                    ISNULL(ra.OtherAdjustments, 0) AS OtherAdjustments,
+                    (ISNULL(lb.QtyOnHandBase, 0) - ISNULL(at.NetAfterTo, 0)) AS CurrentBalance,
+                    i.ReorderLevelBase
+                FROM dbo.InvItems i
+                INNER JOIN dbo.InvCategories c ON i.CategoryId = c.Id
+                LEFT JOIN LiveBal lb ON lb.ItemId = i.Id
+                LEFT JOIN AfterTo at ON at.ItemId = i.Id
+                LEFT JOIN RangeAgg ra ON ra.ItemId = i.Id
+                WHERE i.IsActive = 1
+                  AND (@CategoryId IS NULL OR i.CategoryId = @CategoryId)
+                  AND (
+                      @Search IS NULL
+                      OR i.SkuCode LIKE @SearchLike
+                      OR i.ItemName LIKE @SearchLike
+                      OR i.DisplayName LIKE @SearchLike
+                      OR ISNULL(i.ItemDescription, N'') LIKE @SearchLike
+                  )
+            )
+            SELECT
+                ItemId, SkuCode, ItemName, ItemDescription, DisplayName,
+                CategoryId, CategoryName, Uom, StockUnit, ConversionFactor,
+                (CurrentBalance - TotalStockIn + TotalTransferOut - TotalReturnIn - OtherAdjustments) AS BeginningBalance,
+                TotalStockIn,
+                TotalTransferOut,
+                TotalReturnIn,
+                OtherAdjustments,
+                CurrentBalance,
+                ReorderLevelBase,
+                CAST(CASE WHEN ReorderLevelBase > 0 AND CurrentBalance <= ReorderLevelBase THEN 1 ELSE 0 END AS BIT) AS IsLowStock,
+                CAST(CASE WHEN CurrentBalance <= 0 THEN 1 ELSE 0 END AS BIT) AS IsOutOfStock
+            FROM Calc
+            WHERE (@IncludeZero = 1 OR CurrentBalance <> 0 OR TotalStockIn <> 0 OR TotalTransferOut <> 0 OR TotalReturnIn <> 0 OR OtherAdjustments <> 0)
+            ORDER BY CategoryName ASC, DisplayName ASC;
+            """;
+
+        var rows = (await conn.QueryAsync<InvStockSummaryRowDto>(new CommandDefinition(sql, new
+        {
+            LocId = targetLoc.Id,
+            FromUtc = fromUtc,
+            ToUtc = toUtc,
+            CategoryId = categoryId,
+            Search = trimmedSearch,
+            SearchLike = trimmedSearch is null ? null : $"%{trimmedSearch}%",
+            IncludeZero = includeZero ? 1 : 0
+        }, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct))).AsList();
+
+        return new InvStockSummaryResponseDto
+        {
+            LocationId = targetLoc.Id,
+            LocationCode = targetLoc.Code,
+            LocationName = targetLoc.Name,
+            LocationType = targetLoc.LocationType,
+            FromUtc = fromUtc,
+            ToUtc = toUtc,
+            Rows = rows
+        };
+    }
 
     public async Task<IReadOnlyList<InvStockMovementDto>> ListMovementsAsync(
         int? itemId,
@@ -2547,12 +3417,30 @@ public sealed class InventoryService
                     ELSE NULL
                 END AS OrderCustomerName,
                 m.SupplierId, sup.Name AS SupplierName, m.SerialNumber, m.HasVariance, m.VarianceReason,
-                m.Remarks, m.ActorUserId, m.ActorEmail, m.[Source], m.OccurredAtUtc
+                m.Remarks, m.ActorUserId, m.ActorEmail, m.[Source], m.OccurredAtUtc,
+                m.BalanceAfterFromBase, m.BalanceAfterToBase,
+                CASE
+                    WHEN @LocationId IS NOT NULL THEN CASE WHEN m.ToLocationId = @LocationId THEN m.QuantityBase ELSE 0 END
+                    ELSE CASE WHEN (m.FromLocationId IS NULL AND m.ToLocationId IS NOT NULL) OR m.MovementType IN ('RETURN_TO_WAREHOUSE', 'TRANSFER_REVERSAL') THEN m.QuantityBase ELSE 0 END
+                END AS InQtyBase,
+                CASE
+                    WHEN @LocationId IS NOT NULL THEN CASE WHEN m.FromLocationId = @LocationId THEN m.QuantityBase ELSE 0 END
+                    ELSE CASE WHEN (m.FromLocationId IS NOT NULL AND m.ToLocationId IS NULL) OR m.MovementType IN ('ISSUE_TO_TEAM', 'DEFECTIVE_WRITE_OFF') THEN m.QuantityBase ELSE 0 END
+                END AS OutQtyBase,
+                CASE
+                    WHEN @LocationId IS NOT NULL THEN CASE WHEN m.ToLocationId = @LocationId THEN m.BalanceAfterToBase WHEN m.FromLocationId = @LocationId THEN m.BalanceAfterFromBase ELSE NULL END
+                    WHEN m.FromLocationId IS NOT NULL AND m.ToLocationId IS NULL THEN m.BalanceAfterFromBase
+                    WHEN m.FromLocationId IS NULL AND m.ToLocationId IS NOT NULL THEN m.BalanceAfterToBase
+                    WHEN m.MovementType IN ('ISSUE_TO_TEAM', 'DEFECTIVE_WRITE_OFF') THEN m.BalanceAfterFromBase
+                    ELSE m.BalanceAfterToBase
+                END AS RunningBalanceBase,
+                tf.Id AS TransferFormId
             FROM dbo.InvStockMovements m
             INNER JOIN dbo.InvItems i ON m.ItemId = i.Id
             LEFT JOIN dbo.InvLocations fl ON m.FromLocationId = fl.Id
             LEFT JOIN dbo.InvLocations tl ON m.ToLocationId = tl.Id
             LEFT JOIN dbo.InvSuppliers sup ON m.SupplierId = sup.Id
+            LEFT JOIN dbo.InvTransferForms tf ON m.ReferenceType IN ('MTF', 'MTF_CANCEL') AND m.ReferenceId = tf.ReferenceNo
             LEFT JOIN dbo.JobOrder jo ON m.ReferenceType = 'JOB_ORDER' AND TRY_CAST(m.ReferenceId AS INT) = jo.Id
             LEFT JOIN dbo.ServiceOrders so ON m.ReferenceType = 'SERVICE_ORDER' AND TRY_CAST(m.ReferenceId AS INT) = so.id
             WHERE (@ItemId IS NULL OR m.ItemId = @ItemId)
@@ -2875,7 +3763,9 @@ public sealed class InventoryService
                 varianceReason: varReason,
                 remarks: TrimOrNull(remarks, 500),
                 actor,
-                ct);
+                ct,
+                balanceAfterFromBase: delta > 0 ? newBalance : null,
+                balanceAfterToBase: delta < 0 ? newBalance : null);
         }
 
         if (!string.IsNullOrWhiteSpace(cleanSn))
@@ -3537,7 +4427,9 @@ public sealed class InventoryService
         string? varianceReason,
         string? remarks,
         InventoryActorContext actor,
-        CancellationToken ct)
+        CancellationToken ct,
+        decimal? balanceAfterFromBase = null,
+        decimal? balanceAfterToBase = null)
     {
         var movementUid = Guid.NewGuid().ToString("D");
         return await conn.ExecuteScalarAsync<long>(new CommandDefinition("""
@@ -3545,14 +4437,14 @@ public sealed class InventoryService
                 MovementUid, MovementType, ItemId, FromLocationId, ToLocationId,
                 QuantityBase, QuantityInput, InputUnit, ReferenceType, ReferenceId,
                 SupplierId, SerialNumber, HasVariance, VarianceReason, Remarks,
-                ActorUserId, ActorEmail, [Source]
+                ActorUserId, ActorEmail, [Source], BalanceAfterFromBase, BalanceAfterToBase
             )
             OUTPUT INSERTED.Id
             VALUES (
                 @MovementUid, @MovementType, @ItemId, @FromLocationId, @ToLocationId,
                 @QuantityBase, @QuantityInput, @InputUnit, @ReferenceType, @ReferenceId,
                 @SupplierId, @SerialNumber, @HasVariance, @VarianceReason, @Remarks,
-                @ActorUserId, @ActorEmail, @Source
+                @ActorUserId, @ActorEmail, @Source, @BalanceAfterFromBase, @BalanceAfterToBase
             );
             """, new
         {
@@ -3573,7 +4465,9 @@ public sealed class InventoryService
             Remarks = TrimOrNull(remarks, 500),
             ActorUserId = actor.UserId,
             ActorEmail = actor.Email ?? actor.FullName,
-            actor.Source
+            actor.Source,
+            BalanceAfterFromBase = balanceAfterFromBase,
+            BalanceAfterToBase = balanceAfterToBase
         }, transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
     }
 
@@ -3590,15 +4484,142 @@ public sealed class InventoryService
                 m.FromLocationId, fl.Name AS FromLocationName, m.ToLocationId, tl.Name AS ToLocationName,
                 m.QuantityBase, m.QuantityInput, m.InputUnit, m.ReferenceType, m.ReferenceId,
                 m.SupplierId, sup.Name AS SupplierName, m.SerialNumber, m.HasVariance, m.VarianceReason,
-                m.Remarks, m.ActorUserId, m.ActorEmail, m.[Source], m.OccurredAtUtc
+                m.Remarks, m.ActorUserId, m.ActorEmail, m.[Source], m.OccurredAtUtc,
+                m.BalanceAfterFromBase, m.BalanceAfterToBase,
+                CASE WHEN (m.FromLocationId IS NULL AND m.ToLocationId IS NOT NULL) OR m.MovementType IN ('RETURN_TO_WAREHOUSE', 'TRANSFER_REVERSAL') THEN m.QuantityBase ELSE 0 END AS InQtyBase,
+                CASE WHEN (m.FromLocationId IS NOT NULL AND m.ToLocationId IS NULL) OR m.MovementType IN ('ISSUE_TO_TEAM', 'DEFECTIVE_WRITE_OFF') THEN m.QuantityBase ELSE 0 END AS OutQtyBase,
+                CASE WHEN m.FromLocationId IS NOT NULL AND m.ToLocationId IS NULL THEN m.BalanceAfterFromBase
+                     WHEN m.FromLocationId IS NULL AND m.ToLocationId IS NOT NULL THEN m.BalanceAfterToBase
+                     WHEN m.MovementType IN ('ISSUE_TO_TEAM', 'DEFECTIVE_WRITE_OFF') THEN m.BalanceAfterFromBase
+                     ELSE m.BalanceAfterToBase END AS RunningBalanceBase,
+                tf.Id AS TransferFormId
             FROM dbo.InvStockMovements m
             INNER JOIN dbo.InvItems i ON m.ItemId = i.Id
             LEFT JOIN dbo.InvLocations fl ON m.FromLocationId = fl.Id
             LEFT JOIN dbo.InvLocations tl ON m.ToLocationId = tl.Id
             LEFT JOIN dbo.InvSuppliers sup ON m.SupplierId = sup.Id
+            LEFT JOIN dbo.InvTransferForms tf ON m.ReferenceType IN ('MTF', 'MTF_CANCEL') AND m.ReferenceId = tf.ReferenceNo
             WHERE m.Id IN @Ids
             ORDER BY m.Id ASC;
             """, new { Ids = ids }, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct))).AsList();
+    }
+
+    private async Task AcquireTransferSeqLockAsync(SqlConnection conn, SqlTransaction tx, CancellationToken ct)
+    {
+        var rc = await conn.ExecuteScalarAsync<int>(new CommandDefinition("""
+            DECLARE @rc INT;
+            EXEC @rc = sp_getapplock @Resource = N'InvTransferForm_Seq', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000;
+            SELECT @rc;
+            """, transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+
+        if (rc < 0)
+        {
+            throw new InventoryOperationException(409, "TRANSFER_SEQ_BUSY", "Transfer form sequence is busy; please retry.");
+        }
+    }
+
+    private async Task<string> GenerateNextMtfReferenceNoAsync(SqlConnection conn, SqlTransaction tx, int year, CancellationToken ct)
+    {
+        var prefix = $"MTF-{year}-";
+        var latest = await conn.QueryFirstOrDefaultAsync<string?>(new CommandDefinition("""
+            SELECT TOP 1 ReferenceNo
+            FROM dbo.InvTransferForms WITH (UPDLOCK, HOLDLOCK)
+            WHERE ReferenceNo LIKE @PrefixLike
+            ORDER BY TRY_CAST(SUBSTRING(ReferenceNo, LEN(@Prefix) + 1, 20) AS INT) DESC, Id DESC;
+            """, new { Prefix = prefix, PrefixLike = prefix + "%" }, transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+
+        var next = 1;
+        if (!string.IsNullOrWhiteSpace(latest) && latest.Length > prefix.Length)
+        {
+            if (int.TryParse(latest[prefix.Length..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var prev) && prev >= 1)
+            {
+                next = prev + 1;
+            }
+        }
+        return $"{prefix}{next:D4}";
+    }
+
+    private async Task<string?> LoadTeamNameAsync(SqlConnection conn, SqlTransaction tx, int teamId, CancellationToken ct) =>
+        await conn.QueryFirstOrDefaultAsync<string?>(new CommandDefinition(
+            "SELECT Name FROM dbo.Teams WHERE Id = @TeamId;",
+            new { TeamId = teamId }, transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+
+    private async Task RevertCancelledIssuedSerialTxAsync(
+        SqlConnection conn,
+        SqlTransaction tx,
+        string serialNumber,
+        string referenceNo,
+        int warehouseLocId,
+        InventoryActorContext actor,
+        CancellationToken ct)
+    {
+        var existing = await conn.QueryFirstOrDefaultAsync<(long Id, string Status)>(new CommandDefinition("""
+            SELECT Id, Status
+            FROM dbo.InvSerializedUnits WITH (UPDLOCK, HOLDLOCK)
+            WHERE UPPER(SerialNumber) = UPPER(@Sn);
+            """, new { Sn = serialNumber }, transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+
+        if (existing == default)
+        {
+            return;
+        }
+
+        if (existing.Status == "INSTALLED")
+        {
+            throw new InventoryOperationException(409, "SERIAL_ALREADY_INSTALLED",
+                $"Cannot cancel {referenceNo}: serial '{serialNumber}' has already been installed on a customer order.");
+        }
+
+        await conn.ExecuteAsync(new CommandDefinition("""
+            UPDATE dbo.InvSerializedUnits
+            SET Status = 'IN_WAREHOUSE',
+                CurrentLocationId = @WhId,
+                CurrentTeamId = NULL,
+                IssuedAtUtc = NULL,
+                ModifiedBy = @Actor,
+                ModifiedAtUtc = SYSUTCDATETIME()
+            WHERE Id = @Id;
+            """, new { existing.Id, WhId = warehouseLocId, Actor = actor.Email ?? "admin" },
+            transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+    }
+
+    private static string? BuildTransferMoveRemarks(string? lineRemarks, string? formRemarks, string destinationLabel, List<string> serials)
+    {
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(destinationLabel))
+        {
+            parts.Add($"Dest: {destinationLabel.Trim()}");
+        }
+        if (!string.IsNullOrWhiteSpace(lineRemarks))
+        {
+            parts.Add(lineRemarks.Trim());
+        }
+        else if (!string.IsNullOrWhiteSpace(formRemarks))
+        {
+            parts.Add(formRemarks.Trim());
+        }
+        if (serials.Count > 1)
+        {
+            parts.Add($"SNs: {string.Join(", ", serials)}");
+        }
+        var combined = string.Join(" | ", parts);
+        return TrimOrNull(combined, 500);
+    }
+
+    private static List<string> ParseSerialJson(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return [];
+        }
+        try
+        {
+            return System.Text.Json.JsonSerializer.Deserialize<List<string>>(json) ?? [];
+        }
+        catch
+        {
+            return [];
+        }
     }
 
     private async Task<OrderHeaderRow?> LoadOrderHeaderAsync(SqlConnection conn, SqlTransaction? tx, string entityType, int entityId, CancellationToken ct)

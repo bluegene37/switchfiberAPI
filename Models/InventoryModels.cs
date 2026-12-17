@@ -314,6 +314,12 @@ public sealed class InvStockMovementDto
     public string? ActorEmail { get; set; }
     public string Source { get; set; } = "API_V2";
     public DateTime OccurredAtUtc { get; set; }
+    public decimal? BalanceAfterFromBase { get; set; }
+    public decimal? BalanceAfterToBase { get; set; }
+    public decimal InQtyBase { get; set; }
+    public decimal OutQtyBase { get; set; }
+    public decimal? RunningBalanceBase { get; set; }
+    public long? TransferFormId { get; set; }
 }
 
 public sealed class InvSerializedUnitDto
@@ -589,6 +595,7 @@ public sealed class InvDashboardDto
     public int PendingPulloutsCount { get; set; }
     public int OverdueBorrowedCount { get; set; }
     public int PendingDefectiveCount { get; set; }
+    public int PendingTransferFormsCount { get; set; }
     public IReadOnlyList<InvDailyConsumptionDto> DailyConsumption14d { get; set; } = [];
     public IReadOnlyList<InvTeamConsumptionDto> TeamConsumption30d { get; set; } = [];
     public IReadOnlyList<InvTopConsumedItemDto> TopConsumed30d { get; set; } = [];
@@ -632,4 +639,139 @@ public sealed class InvAnomalyDto
     public string? ReferenceId { get; set; }
     public string? SerialNumber { get; set; }
     public DateTime OccurredAtUtc { get; set; }
+}
+
+// -------------------------------------------------------------------------
+// Materials Transfer Forms (MTF) & Stock Summary (Bin Card)
+// -------------------------------------------------------------------------
+
+public sealed class InvTransferFormItemDto
+{
+    public long Id { get; set; }
+    public long TransferFormId { get; set; }
+    public string TransferUid { get; set; } = string.Empty;
+    public int? TeamId { get; set; }
+    public int LineNo { get; set; }
+    public int ItemId { get; set; }
+    public string ItemSkuCode { get; set; } = string.Empty;
+    public string ItemDisplayName { get; set; } = string.Empty;
+    public string Uom { get; set; } = "PCS";
+    public string ConsumeUnit { get; set; } = "PCS";
+    public decimal RequestedQty { get; set; }
+    public decimal ActualIssuedQty { get; set; }
+    public decimal ActualIssuedBase { get; set; }
+    public List<string> SerialNumbers { get; set; } = [];
+    public string? Remarks { get; set; }
+}
+
+public sealed class InvTransferFormDto
+{
+    public long Id { get; set; }
+    public string TransferUid { get; set; } = string.Empty;
+    public string ReferenceNo { get; set; } = string.Empty;
+    public string TransferType { get; set; } = "ISSUE_TO_TEAM"; // ISSUE_TO_TEAM | SITE_OUT | RETURN_TO_WAREHOUSE
+    public string Status { get; set; } = "PENDING_RECEIPT"; // PENDING_RECEIPT | RECEIVED | CANCELLED
+    public int FromLocationId { get; set; }
+    public string FromLocationName { get; set; } = string.Empty;
+    public int? ToLocationId { get; set; }
+    public string? ToLocationName { get; set; }
+    public int? TeamId { get; set; }
+    public string? TeamName { get; set; }
+    public string DestinationLabel { get; set; } = string.Empty;
+    public DateTime TransferDate { get; set; }
+    public int? ReleasedByUserId { get; set; }
+    public string ReleasedByName { get; set; } = string.Empty;
+    public string? ReleasedBySignature { get; set; }
+    public DateTime ReleasedAtUtc { get; set; }
+    public int? ReceivedByUserId { get; set; }
+    public string? ReceivedByName { get; set; }
+    public string? ReceivedBySignature { get; set; }
+    public bool HasReceivedSignature { get; set; }
+    public DateTime? ReceivedAtUtc { get; set; }
+    public string? Remarks { get; set; }
+    public string? ReceiptRemarks { get; set; }
+    public DateTime? CancelledAtUtc { get; set; }
+    public string? CancelledBy { get; set; }
+    public string? CancelReason { get; set; }
+    public string CreatedBy { get; set; } = string.Empty;
+    public DateTime CreatedAtUtc { get; set; }
+    public DateTime ModifiedAtUtc { get; set; }
+    public int LineCount { get; set; }
+    public decimal TotalActualIssuedBase { get; set; }
+    public IReadOnlyList<InvTransferFormItemDto> Items { get; set; } = [];
+}
+
+public sealed class CreateTransferFormLineRequest
+{
+    public int ItemId { get; set; }
+    public decimal RequestedQty { get; set; }
+    public decimal? ActualIssuedQty { get; set; }
+    public string? Unit { get; set; }
+    public List<string>? SerialNumbers { get; set; }
+    public string? Remarks { get; set; }
+}
+
+public sealed class CreateTransferFormRequest
+{
+    public string TransferType { get; set; } = "ISSUE_TO_TEAM";
+    public int? TeamId { get; set; }
+    public int? SourceLocationId { get; set; }
+    public int? DestinationLocationId { get; set; }
+    public string? DestinationLabel { get; set; }
+    public DateTime? TransferDate { get; set; }
+    public string? ReferenceNo { get; set; }
+    public string? ReleasedByName { get; set; }
+    public string? ReleasedBySignature { get; set; }
+    public string? ReceivedByName { get; set; }
+    public string? ReceivedBySignature { get; set; }
+    public bool ImmediateReceipt { get; set; }
+    public string? Remarks { get; set; }
+    public List<CreateTransferFormLineRequest> Lines { get; set; } = [];
+}
+
+public sealed class AcknowledgeTransferFormRequest
+{
+    public int? ReceivedByUserId { get; set; }
+    public string? ReceivedByName { get; set; }
+    public string? ReceivedBySignature { get; set; }
+    public string? Remarks { get; set; }
+}
+
+public sealed class CancelTransferFormRequest
+{
+    public string? Reason { get; set; }
+}
+
+public sealed class InvStockSummaryRowDto
+{
+    public int ItemId { get; set; }
+    public string SkuCode { get; set; } = string.Empty;
+    public string ItemName { get; set; } = string.Empty;
+    public string? ItemDescription { get; set; }
+    public string DisplayName { get; set; } = string.Empty;
+    public int CategoryId { get; set; }
+    public string CategoryName { get; set; } = string.Empty;
+    public string Uom { get; set; } = "PCS";
+    public string StockUnit { get; set; } = "PCS";
+    public decimal ConversionFactor { get; set; } = 1;
+    public decimal BeginningBalance { get; set; }
+    public decimal TotalStockIn { get; set; }
+    public decimal TotalTransferOut { get; set; }
+    public decimal TotalReturnIn { get; set; }
+    public decimal OtherAdjustments { get; set; }
+    public decimal CurrentBalance { get; set; }
+    public decimal ReorderLevelBase { get; set; }
+    public bool IsLowStock { get; set; }
+    public bool IsOutOfStock { get; set; }
+}
+
+public sealed class InvStockSummaryResponseDto
+{
+    public int LocationId { get; set; }
+    public string LocationCode { get; set; } = string.Empty;
+    public string LocationName { get; set; } = string.Empty;
+    public string LocationType { get; set; } = string.Empty;
+    public DateTime? FromUtc { get; set; }
+    public DateTime? ToUtc { get; set; }
+    public IReadOnlyList<InvStockSummaryRowDto> Rows { get; set; } = [];
 }

@@ -194,6 +194,60 @@ public static class InventoryEndpoints
             RunWithActorAsync(ctx, svc, actor => svc.SubmitCycleCountAsync(req, actor, ct), ct, StatusCodes.Status201Created))
             .WithSummary("Submit physical cycle count for a warehouse or team van location");
 
+        // Materials Transfer Forms (MTF)
+        group.MapGet("/transfers", (
+            InventoryService svc,
+            [FromQuery] string? status,
+            [FromQuery] string? transferType,
+            [FromQuery] int? teamId,
+            [FromQuery] DateTime? fromDate,
+            [FromQuery] DateTime? toDate,
+            [FromQuery] string? search,
+            [FromQuery] int? limit,
+            CancellationToken ct) =>
+            RunAsync(() => svc.ListTransferFormsAsync(status, transferType, teamId, fromDate, toDate, search, limit, ct)))
+            .CacheOutput("InventoryList")
+            .WithSummary("List Materials Transfer Forms (MTF) with custody status and line totals");
+
+        group.MapGet("/transfers/{idOrUid}", async (
+            string idOrUid,
+            InventoryService svc,
+            CancellationToken ct) =>
+        {
+            var form = await svc.GetTransferFormAsync(idOrUid, ct);
+            return form is null
+                ? Results.NotFound(new { error = $"Transfer form '{idOrUid}' not found.", code = "TRANSFER_NOT_FOUND" })
+                : Results.Ok(form);
+        })
+        .CacheOutput("InventoryItem")
+        .WithSummary("Get full Materials Transfer Form slip with line items and signatures");
+
+        group.MapPost("/transfers", (
+            HttpContext ctx,
+            [FromBody] CreateTransferFormRequest req,
+            InventoryService svc,
+            CancellationToken ct) =>
+            RunWithActorAsync(ctx, svc, actor => svc.CreateTransferFormAsync(req, actor, ct), ct, StatusCodes.Status201Created))
+            .WithSummary("Create a Materials Transfer Form (MTF) and atomically post warehouse/van movements");
+
+        group.MapPost("/transfers/{idOrUid}/acknowledge", (
+            HttpContext ctx,
+            string idOrUid,
+            [FromBody] AcknowledgeTransferFormRequest req,
+            InventoryService svc,
+            CancellationToken ct) =>
+            RunWithActorAsync(ctx, svc, actor => svc.AcknowledgeTransferFormAsync(idOrUid, req, actor, ct), ct))
+            .WithSummary("Record technician or in-person receipt signature on a Materials Transfer Form");
+
+        group.MapPost("/transfers/{id:long}/cancel", (
+            HttpContext ctx,
+            long id,
+            [FromBody] CancelTransferFormRequest? req,
+            InventoryService svc,
+            CancellationToken ct) =>
+            RunWithActorAsync(ctx, svc, actor => svc.CancelTransferFormAsync(id, req, actor, ct), ct))
+            .WithSummary("Cancel a Materials Transfer Form and atomically reverse stock movements");
+
         // Serialized Units & Pullouts
         group.MapGet("/serialized", (
             InventoryService svc,
@@ -383,6 +437,20 @@ public static class InventoryEndpoints
                 itemId, locationId, movementType, hasVarianceOnly ?? false, fromUtc, toUtc, search, limit, ct)))
             .CacheOutput("InventoryList")
             .WithSummary("Query immutable stock movement ledger");
+
+        group.MapGet("/reports/stock-summary", (
+            InventoryService svc,
+            [FromQuery] int? locationId,
+            [FromQuery] DateTime? fromUtc,
+            [FromQuery] DateTime? toUtc,
+            [FromQuery] int? categoryId,
+            [FromQuery] string? search,
+            [FromQuery] bool? includeZero,
+            CancellationToken ct) =>
+            RunAsync(() => svc.GetStockSummaryAsync(
+                locationId, fromUtc, toUtc, categoryId, search, includeZero ?? true, ct)))
+            .CacheOutput("InventoryList")
+            .WithSummary("Bin-card stock summary per location (Beginning Balance, Stock-In, Transfer Out, Return In, Current Balance)");
 
         group.MapGet("/reports/team-variance", (
             InventoryService svc,
