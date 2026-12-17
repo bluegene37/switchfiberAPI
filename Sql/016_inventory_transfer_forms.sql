@@ -2,15 +2,15 @@
 -- 016_inventory_transfer_forms.sql
 -- Stage 2: Materials Transfer Form (MTF) custody workflow, running balances
 --          on InvStockMovements, and Azure SQL CDC for PowerSync v17.
--- Target: SWITCH_Staging ONLY. Zero SQL triggers (EF Core + CDC compliant).
+-- Target: SWITCH_Staging / SWITCH_Prod. Zero SQL triggers (EF Core + CDC compliant).
 -- =============================================================================
 
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
 
-IF DB_NAME() <> N'SWITCH_Staging'
+IF DB_NAME() NOT IN (N'SWITCH_Staging', N'SWITCH_Prod')
 BEGIN
-    RAISERROR(N'016_inventory_transfer_forms.sql must be executed against SWITCH_Staging.', 16, 1);
+    RAISERROR(N'016_inventory_transfer_forms.sql must be executed against SWITCH_Staging or SWITCH_Prod.', 16, 1);
     RETURN;
 END;
 
