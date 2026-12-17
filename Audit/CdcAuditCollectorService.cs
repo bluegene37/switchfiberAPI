@@ -34,6 +34,10 @@ public sealed class CdcAuditCollectorService : BackgroundService
     private readonly ILogger<CdcAuditCollectorService> _logger;
 
     private readonly object _telemetryLock = new();
+    private readonly SemaphoreSlim _wakeSignal = new(0, 1);
+    private volatile bool _paused;
+    private volatile bool _runNowRequested;
+    private int _overridePollIntervalSeconds;
     private DateTime? _lastPollUtc;
     private long _lastPollDurationMs;
     private long _totalCapturedSinceStart;
@@ -61,13 +65,55 @@ public sealed class CdcAuditCollectorService : BackgroundService
         _logger = logger;
     }
 
+    public bool IsPaused => _paused;
+    public int EffectivePollIntervalSeconds =>
+        _overridePollIntervalSeconds > 0
+            ? Math.Clamp(_overridePollIntervalSeconds, 5, 300)
+            : Math.Clamp(_options.PollIntervalSeconds, 5, 300);
+
+    public void SetPaused(bool paused)
+    {
+        _paused = paused;
+        if (!paused)
+        {
+            WakeLoop();
+        }
+    }
+
+    public void TriggerNow()
+    {
+        _runNowRequested = true;
+        WakeLoop();
+    }
+
+    public void UpdatePollIntervalSeconds(int seconds)
+    {
+        Volatile.Write(ref _overridePollIntervalSeconds, Math.Clamp(seconds, 5, 300));
+        WakeLoop();
+    }
+
+    private void WakeLoop()
+    {
+        if (_wakeSignal.CurrentCount == 0)
+        {
+            try
+            {
+                _wakeSignal.Release();
+            }
+            catch (SemaphoreFullException)
+            {
+                // Already signaled
+            }
+        }
+    }
+
     public AuditHealthDto GetHealthSnapshot()
     {
         lock (_telemetryLock)
         {
             return new AuditHealthDto(
-                Enabled: _options.Enabled,
-                PollIntervalSeconds: Math.Clamp(_options.PollIntervalSeconds, 5, 300),
+                Enabled: _options.Enabled && !_paused,
+                PollIntervalSeconds: EffectivePollIntervalSeconds,
                 BatchSize: Math.Clamp(_options.BatchSize, 10, 1000),
                 LastPollUtc: _lastPollUtc,
                 LastPollDurationMs: _lastPollDurationMs,
@@ -95,15 +141,19 @@ public sealed class CdcAuditCollectorService : BackgroundService
             return;
         }
 
-        var pollInterval = TimeSpan.FromSeconds(Math.Clamp(_options.PollIntervalSeconds, 5, 300));
-
         while (!stoppingToken.IsCancellationRequested)
         {
-            await RunPollTickAsync(stoppingToken);
+            var runNow = _runNowRequested;
+            _runNowRequested = false;
+
+            if (!_paused || runNow)
+            {
+                await RunPollTickAsync(stoppingToken);
+            }
 
             try
             {
-                await Task.Delay(pollInterval, stoppingToken);
+                await _wakeSignal.WaitAsync(TimeSpan.FromSeconds(EffectivePollIntervalSeconds), stoppingToken);
             }
             catch (OperationCanceledException)
             {

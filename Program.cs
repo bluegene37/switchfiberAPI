@@ -53,6 +53,9 @@ builder.Services.AddSingleton<JobOrderContractPdfService>();
 builder.Services.AddSingleton<JobOrderWorkflowService>();
 builder.Services.AddSingleton<CdcAuditCollectorService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<CdcAuditCollectorService>());
+builder.Services.AddSingleton<GpsRollupService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<GpsRollupService>());
+builder.Services.AddSingleton<HostServiceInspector>();
 builder.Services.AddProblemDetails();
 
 builder.Services.ConfigureHttpJsonOptions(options =>
@@ -133,6 +136,12 @@ builder.Services.AddOutputCache(options =>
     options.AddPolicy("EmailTemplatesList", new ReadOutputCachePolicy(
         TimeSpan.FromSeconds(cachingOptions.PagedTtlSeconds),
         tag: EmailEndpoints.EmailTemplatesCacheTag));
+    options.AddPolicy("GpsLiveList", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(3),
+        tag: GpsEndpoints.GpsLiveCacheTag));
+    options.AddPolicy("GpsConfig", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(30),
+        tag: GpsEndpoints.GpsConfigCacheTag));
 });
 
 var corsOptions = builder.Configuration.GetSection(CorsOptions.SectionName).Get<CorsOptions>() ?? new CorsOptions();
@@ -311,5 +320,7 @@ app.MapWorkClocksEndpoints();
 app.MapSmsEndpoints();
 app.MapEmailEndpoints();
 app.MapIntegrationSettingsEndpoints();
+app.MapGpsEndpoints();
+app.MapServicesEndpoints();
 
 app.Run();
