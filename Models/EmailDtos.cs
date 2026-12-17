@@ -81,4 +81,40 @@ public sealed record EmailConfigStatusDto(
     bool HasRecipientAllowlist = false,
     IReadOnlyList<string>? AllowedRecipients = null,
     bool AllowManualRecipientOverride = false,
-    int MaxManualRecipients = 1);
+    int MaxManualRecipients = 1,
+    bool TemplatesSchemaReady = false);
+
+public sealed class EmailTemplateDto
+{
+    public int Id { get; set; }
+    public string Code { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public string Scope { get; set; } = "SUBSCRIBER";
+    public string Category { get; set; } = "CUSTOMER";
+    public string SubjectTemplate { get; set; } = string.Empty;
+    public string BodyTemplate { get; set; } = string.Empty;
+    public string? Description { get; set; }
+    public bool AttachContractDefault { get; set; }
+    public bool IsActive { get; set; }
+    public bool IsDefault { get; set; }
+    public int SortOrder { get; set; }
+    public string? CreatedBy { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public string? ModifiedBy { get; set; }
+    public DateTime ModifiedAtUtc { get; set; }
+}
+
+public sealed class UpsertEmailTemplateRequest
+{
+    public string? Code { get; set; }
+    public string? Name { get; set; }
+    public string? Scope { get; set; }
+    public string? Category { get; set; }
+    public string? SubjectTemplate { get; set; }
+    public string? BodyTemplate { get; set; }
+    public string? Description { get; set; }
+    public bool? AttachContractDefault { get; set; }
+    public bool? IsActive { get; set; }
+    public bool? IsDefault { get; set; }
+    public int? SortOrder { get; set; }
+}

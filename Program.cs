@@ -130,6 +130,9 @@ builder.Services.AddOutputCache(options =>
     options.AddPolicy("SmsTemplatesList", new ReadOutputCachePolicy(
         TimeSpan.FromSeconds(cachingOptions.PagedTtlSeconds),
         tag: SmsEndpoints.SmsTemplatesCacheTag));
+    options.AddPolicy("EmailTemplatesList", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(cachingOptions.PagedTtlSeconds),
+        tag: EmailEndpoints.EmailTemplatesCacheTag));
 });
 
 var corsOptions = builder.Configuration.GetSection(CorsOptions.SectionName).Get<CorsOptions>() ?? new CorsOptions();
