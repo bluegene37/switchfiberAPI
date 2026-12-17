@@ -114,6 +114,9 @@ public sealed class IntegrationConfigStore : IHostedService
         return current;
     }
 
+    public (EmailOptions Email, ResendOptions Resend) GetBaseEmailOptions() =>
+        (CloneEmailOptions(_baseEmail), CloneResendOptions(_baseResend));
+
     private async Task RefreshInBackgroundAsync()
     {
         try

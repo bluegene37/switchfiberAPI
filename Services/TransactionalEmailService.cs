@@ -102,40 +102,22 @@ public sealed class TransactionalEmailService
         _emailOptions.Enabled ||
         (_resendOptions.Enabled && !string.IsNullOrWhiteSpace(_resendOptions.ApiKey));
 
-    public string ResolveActiveProviderName()
+    public string ResolveActiveProviderName() =>
+        ResolveProviderName(_emailOptions, _resendOptions);
+
+    public string ResolveBaseProviderName()
     {
-        if (_emailOptions.Enabled)
-        {
-            return NormalizeConfiguredProvider(_emailOptions.Provider);
-        }
-
-        if (_resendOptions.Enabled && !string.IsNullOrWhiteSpace(_resendOptions.ApiKey))
-        {
-            return "Resend";
-        }
-
-        return NormalizeConfiguredProvider(_emailOptions.Provider);
+        var (email, resend) = _configStore.GetBaseEmailOptions();
+        return ResolveProviderName(email, resend);
     }
 
-    public string? ResolveActiveFromEmail()
+    public string? ResolveActiveFromEmail() =>
+        ResolveFromEmail(_emailOptions, _resendOptions);
+
+    public string? ResolveBaseFromEmail()
     {
-        if (_emailOptions.Enabled)
-        {
-            if (IsAzureEmailProvider(_emailOptions.Provider) &&
-                !string.IsNullOrWhiteSpace(_emailOptions.Azure.SenderAddress))
-            {
-                return _emailOptions.Azure.SenderAddress.Trim();
-            }
-
-            return string.IsNullOrWhiteSpace(_emailOptions.FromEmail) ? null : _emailOptions.FromEmail.Trim();
-        }
-
-        if (_resendOptions.Enabled && !string.IsNullOrWhiteSpace(_resendOptions.ApiKey))
-        {
-            return string.IsNullOrWhiteSpace(_resendOptions.FromEmail) ? null : _resendOptions.FromEmail.Trim();
-        }
-
-        return string.IsNullOrWhiteSpace(_emailOptions.FromEmail) ? null : _emailOptions.FromEmail.Trim();
+        var (email, resend) = _configStore.GetBaseEmailOptions();
+        return ResolveFromEmail(email, resend);
     }
 
     public string? ResolveActiveFromName()
@@ -154,8 +136,53 @@ public sealed class TransactionalEmailService
     }
 
     public string FormatEffectiveSubject(string subject) =>
-        _emailOptions.Enabled && !string.IsNullOrWhiteSpace(_emailOptions.SubjectPrefix)
-            ? $"{_emailOptions.SubjectPrefix}{subject}"
+        FormatSubject(_emailOptions, subject);
+
+    public string FormatBaseEffectiveSubject(string subject)
+    {
+        var (email, _) = _configStore.GetBaseEmailOptions();
+        return FormatSubject(email, subject);
+    }
+
+    private static string ResolveProviderName(EmailOptions email, ResendOptions resend)
+    {
+        if (email.Enabled)
+        {
+            return NormalizeConfiguredProvider(email.Provider);
+        }
+
+        if (resend.Enabled && !string.IsNullOrWhiteSpace(resend.ApiKey))
+        {
+            return "Resend";
+        }
+
+        return NormalizeConfiguredProvider(email.Provider);
+    }
+
+    private static string? ResolveFromEmail(EmailOptions email, ResendOptions resend)
+    {
+        if (email.Enabled)
+        {
+            if (IsAzureEmailProvider(email.Provider) &&
+                !string.IsNullOrWhiteSpace(email.Azure.SenderAddress))
+            {
+                return email.Azure.SenderAddress.Trim();
+            }
+
+            return string.IsNullOrWhiteSpace(email.FromEmail) ? null : email.FromEmail.Trim();
+        }
+
+        if (resend.Enabled && !string.IsNullOrWhiteSpace(resend.ApiKey))
+        {
+            return string.IsNullOrWhiteSpace(resend.FromEmail) ? null : resend.FromEmail.Trim();
+        }
+
+        return string.IsNullOrWhiteSpace(email.FromEmail) ? null : email.FromEmail.Trim();
+    }
+
+    private static string FormatSubject(EmailOptions email, string subject) =>
+        email.Enabled && !string.IsNullOrWhiteSpace(email.SubjectPrefix)
+            ? $"{email.SubjectPrefix}{subject}"
             : subject;
 
     public bool HasRecipientAllowlistConfigured() =>
@@ -228,7 +255,7 @@ public sealed class TransactionalEmailService
             <p>Regards,<br/>SwitchFiber Support</p>
             """;
 
-        return SendAsync(order.EmailAddress, subject, html, ct);
+        return SendWithBaseServerConfigAsync(order.EmailAddress, subject, html, ct);
     }
 
     public Task<EmailNotificationResult> SendServiceOrderRescheduledAsync(ServiceOrderDto order, CancellationToken ct)
@@ -250,7 +277,7 @@ public sealed class TransactionalEmailService
             <p>Regards,<br/>SwitchFiber Support</p>
             """;
 
-        return SendAsync(order.EmailAddress, subject, html, ct);
+        return SendWithBaseServerConfigAsync(order.EmailAddress, subject, html, ct);
     }
 
     public Task<EmailNotificationResult> SendJobOrderContractAsync(
@@ -429,6 +456,25 @@ public sealed class TransactionalEmailService
             attachments,
             textBody,
             bypassAllowlist,
+            ct);
+    }
+
+    private Task<EmailNotificationResult> SendWithBaseServerConfigAsync(
+        string? toEmail,
+        string subject,
+        string html,
+        CancellationToken ct)
+    {
+        var (baseEmail, baseResend) = _configStore.GetBaseEmailOptions();
+        return SendCoreAsync(
+            baseEmail,
+            baseResend,
+            string.IsNullOrWhiteSpace(toEmail) ? [] : [toEmail.Trim()],
+            subject,
+            html,
+            attachments: null,
+            textBody: null,
+            bypassAllowlist: false,
             ct);
     }
 
