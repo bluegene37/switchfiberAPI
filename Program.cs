@@ -57,6 +57,7 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<CdcAuditCollectorS
 builder.Services.AddSingleton<GpsRollupService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<GpsRollupService>());
 builder.Services.AddSingleton<HostServiceInspector>();
+builder.Services.AddSingleton<InventoryService>();
 builder.Services.AddProblemDetails();
 
 builder.Services.ConfigureHttpJsonOptions(options =>
@@ -143,6 +144,12 @@ builder.Services.AddOutputCache(options =>
     options.AddPolicy("GpsConfig", new ReadOutputCachePolicy(
         TimeSpan.FromSeconds(30),
         tag: GpsEndpoints.GpsConfigCacheTag));
+    options.AddPolicy("InventoryList", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(cachingOptions.PagedTtlSeconds),
+        tag: InventoryService.InventoryCacheTag));
+    options.AddPolicy("InventoryItem", new ReadOutputCachePolicy(
+        TimeSpan.FromSeconds(cachingOptions.SingleItemTtlSeconds),
+        tag: InventoryService.InventoryCacheTag));
 });
 
 var corsOptions = builder.Configuration.GetSection(CorsOptions.SectionName).Get<CorsOptions>() ?? new CorsOptions();
@@ -323,5 +330,6 @@ app.MapEmailEndpoints();
 app.MapIntegrationSettingsEndpoints();
 app.MapGpsEndpoints();
 app.MapServicesEndpoints();
+app.MapInventoryEndpoints();
 
 app.Run();
