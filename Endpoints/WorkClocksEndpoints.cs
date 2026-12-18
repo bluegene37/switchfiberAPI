@@ -794,6 +794,18 @@ public static class WorkClocksEndpoints
             return NotFoundOrder(entityType!, entityId);
         }
 
+        if (IsStartClockBlockedForJobOrder(entityType!, orderMeta, out var blockedStatus))
+        {
+            return Results.Json(
+                new
+                {
+                    error = $"Cannot start work clock because Job Order {entityId} is already '{blockedStatus}'.",
+                    code = "ORDER_STATUS_LOCKED",
+                    orderStatus = blockedStatus
+                },
+                statusCode: StatusCodes.Status409Conflict);
+        }
+
         var userMeta = await FetchUserMetaAsync(conn, userId, db.CommandTimeoutSeconds, ct);
         if (userMeta is null)
         {
@@ -1948,7 +1960,9 @@ public static class WorkClocksEndpoints
                   Id AS EntityId,
                   COALESCE(NULLIF(AccountNo, N''), NULLIF(ApplicationId, N''), CAST(Id AS nvarchar(20))) AS OrderReference,
                   NULLIF(LTRIM(RTRIM(CONCAT(COALESCE(FirstName, N''), N' ', COALESCE(LastName, N'')))), N'') AS CustomerName,
-                  COALESCE(NULLIF(OnsiteStatus, N''), NULLIF(Status, N'')) AS OrderStatus
+                  COALESCE(NULLIF(OnsiteStatus, N''), NULLIF(Status, N'')) AS OrderStatus,
+                  Status AS PrimaryStatus,
+                  OnsiteStatus AS SecondaryStatus
               FROM dbo.JobOrder
               WHERE Id = @EntityId;
               """
@@ -1957,13 +1971,45 @@ public static class WorkClocksEndpoints
                   id AS EntityId,
                   COALESCE(NULLIF(accountNumber, N''), CAST(id AS nvarchar(20))) AS OrderReference,
                   NULLIF(LTRIM(RTRIM(FullName)), N'') AS CustomerName,
-                  COALESCE(NULLIF(VisitStatus, N''), NULLIF(SupportStatus, N'')) AS OrderStatus
+                  COALESCE(NULLIF(VisitStatus, N''), NULLIF(SupportStatus, N'')) AS OrderStatus,
+                  SupportStatus AS PrimaryStatus,
+                  VisitStatus AS SecondaryStatus
               FROM dbo.ServiceOrders
               WHERE id = @EntityId;
               """;
 
         return conn.QueryFirstOrDefaultAsync<OrderMetaRow>(
             new CommandDefinition(sql, new { EntityId = entityId }, transaction: tx, commandTimeout: timeoutSeconds, cancellationToken: ct));
+    }
+
+    private static bool IsStartClockBlockedForJobOrder(string entityType, OrderMetaRow orderMeta, out string blockedStatus)
+    {
+        blockedStatus = string.Empty;
+        if (!string.Equals(entityType, "JOB_ORDER", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        foreach (var raw in new[] { orderMeta.PrimaryStatus, orderMeta.SecondaryStatus })
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            var trimmed = raw.Trim();
+            if (string.Equals(trimmed, "Activated", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(trimmed, "Completed", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(trimmed, "Done", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(trimmed, "Cancelled", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(trimmed, "Canceled", StringComparison.OrdinalIgnoreCase))
+            {
+                blockedStatus = trimmed;
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static Task<UserMetaRow?> FetchUserMetaAsync(
@@ -2341,6 +2387,8 @@ public static class WorkClocksEndpoints
         public string? OrderReference { get; set; }
         public string? CustomerName { get; set; }
         public string? OrderStatus { get; set; }
+        public string? PrimaryStatus { get; set; }
+        public string? SecondaryStatus { get; set; }
     }
 
     private sealed class UserMetaRow

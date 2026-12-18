@@ -384,14 +384,25 @@ public static partial class ServiceOrdersEndpoints
 
         if (!setColumns.Contains("supportstatus") || string.IsNullOrWhiteSpace(supportStatusVal))
         {
+            supportStatusVal = !string.IsNullOrWhiteSpace(visitStatusVal)
+                ? DeriveSupportStatusFromVisitStatus(visitStatusVal) ?? "Pending"
+                : "Pending";
+
             if (!setColumns.Contains("supportstatus"))
             {
                 columns.Add("SupportStatus");
                 values.Add("@p_supportstatus");
+                sqlParams.Add("p_supportstatus", supportStatusVal, DbType.String, size: 100);
             }
-
-            supportStatusVal = "Pending";
-            sqlParams.Add("p_supportstatus", supportStatusVal, DbType.String, size: 100);
+            else
+            {
+                var idx = columns.FindIndex(c => string.Equals(c, "SupportStatus", StringComparison.OrdinalIgnoreCase));
+                if (idx >= 0)
+                {
+                    values[idx] = "@p_supportstatus_sync";
+                    sqlParams.Add("p_supportstatus_sync", supportStatusVal, DbType.String, size: 100);
+                }
+            }
         }
 
         if (!setColumns.Contains("legacyorderid"))
@@ -666,6 +677,30 @@ public static partial class ServiceOrdersEndpoints
                 case "city":
                     effectiveCity = parsedString;
                     break;
+            }
+        }
+
+        if (hasVisitStatus && !string.IsNullOrWhiteSpace(visitStatusVal))
+        {
+            var visitStatusChanged = !string.Equals(
+                visitStatusVal.Trim(),
+                existing.VisitStatus?.Trim(),
+                StringComparison.OrdinalIgnoreCase);
+            var supportStatusBlankOrUnchanged = !hasSupportStatus ||
+                string.IsNullOrWhiteSpace(supportStatusVal) ||
+                string.Equals(supportStatusVal.Trim(), existing.SupportStatus?.Trim(), StringComparison.OrdinalIgnoreCase);
+
+            if (!hasSupportStatus || (visitStatusChanged && supportStatusBlankOrUnchanged))
+            {
+                var derivedSupport = DeriveSupportStatusFromVisitStatus(visitStatusVal);
+                if (!string.IsNullOrWhiteSpace(derivedSupport))
+                {
+                    supportStatusVal = derivedSupport;
+                    assignments.RemoveAll(a => a.StartsWith("SupportStatus =", StringComparison.OrdinalIgnoreCase));
+                    assignments.Add("SupportStatus = @p_supportstatus_sync");
+                    sqlParams.Add("p_supportstatus_sync", supportStatusVal, DbType.String, size: 100);
+                    hasSupportStatus = true;
+                }
             }
         }
 
@@ -1511,6 +1546,32 @@ public static partial class ServiceOrdersEndpoints
         public string? Group { get; set; }
         public string? BillingStatus { get; set; }
         public string? Status { get; set; }
+    }
+
+    private static string? DeriveSupportStatusFromVisitStatus(string? visitStatus)
+    {
+        if (string.IsNullOrWhiteSpace(visitStatus))
+        {
+            return null;
+        }
+
+        var token = new string(
+            visitStatus.Trim()
+                .Where(c => !char.IsWhiteSpace(c) && c != '-' && c != '_')
+                .Select(char.ToLowerInvariant)
+                .ToArray());
+
+        return token switch
+        {
+            "" => null,
+            "inprogress" => "In Progress",
+            "pending" => "Pending",
+            "scheduled" or "dispatched" or "reschedule" or "rescheduled" or "forvisit" => "For Visit",
+            "done" or "completed" or "resolved" or "closed" => "Resolved",
+            "cancelled" or "canceled" => "Cancelled",
+            "failed" => "Failed",
+            _ => "In Progress"
+        };
     }
 
     private static bool IsTerminalServiceOrderCompletion(string? visitStatus, string? supportStatus)

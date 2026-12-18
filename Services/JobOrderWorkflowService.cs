@@ -151,12 +151,13 @@ public sealed class JobOrderWorkflowService
                 return new ContractEmailTriggerResult(
                     Found: true, Attempted: false, Sent: false, AlreadySent: false,
                     RecipientEmail: null, MessageId: null, ContractLink: jo.ContractLink,
-                    SkippedReason: "Job Order status is not Completed or Activated.", Error: null);
+                    SkippedReason: "Job Order status is not Activated.", Error: null);
             }
 
             if (!force &&
-                !string.IsNullOrWhiteSpace(jo.ContractLink) &&
-                jo.ContractLink.Trim().StartsWith("emailed:", StringComparison.OrdinalIgnoreCase))
+                ((!string.IsNullOrWhiteSpace(jo.ContractLink) &&
+                  jo.ContractLink.Trim().StartsWith("emailed:", StringComparison.OrdinalIgnoreCase)) ||
+                 await HasSentContractEmailLogAsync(conn, jo.Id, ct)))
             {
                 return new ContractEmailTriggerResult(
                     Found: true, Attempted: false, Sent: false, AlreadySent: true,
@@ -879,6 +880,37 @@ public sealed class JobOrderWorkflowService
         !string.IsNullOrWhiteSpace(email) &&
         email.Trim().EndsWith("@switchfiber.ph", StringComparison.OrdinalIgnoreCase);
 
+    private async Task<bool> HasSentContractEmailLogAsync(SqlConnection conn, int jobOrderId, CancellationToken ct)
+    {
+        const string sql = """
+            SELECT TOP 1 1
+            FROM dbo.EmailLogs
+            WHERE Category = 'CONTRACT'
+              AND Status = 'SENT'
+              AND (JobOrderId = @JobOrderId OR (EntityType = 'JOB_ORDER' AND EntityId = @EntityId));
+            """;
+
+        try
+        {
+            var found = await conn.QueryFirstOrDefaultAsync<int?>(
+                new CommandDefinition(
+                    sql,
+                    new
+                    {
+                        JobOrderId = jobOrderId,
+                        EntityId = jobOrderId.ToString(CultureInfo.InvariantCulture)
+                    },
+                    commandTimeout: _db.CommandTimeoutSeconds,
+                    cancellationToken: ct));
+            return found.HasValue;
+        }
+        catch (SqlException ex) when (ex.Number == 208)
+        {
+            _logger.LogWarning(ex, "dbo.EmailLogs table is unavailable during contract duplicate-send check for JobOrder {JobOrderId}.", jobOrderId);
+            return false;
+        }
+    }
+
     public static bool IsContractEligibleStatus(string? status)
     {
         if (string.IsNullOrWhiteSpace(status))
@@ -886,9 +918,7 @@ public sealed class JobOrderWorkflowService
             return false;
         }
 
-        var trimmed = status.Trim();
-        return string.Equals(trimmed, "Completed", StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(trimmed, "Activated", StringComparison.OrdinalIgnoreCase);
+        return string.Equals(status.Trim(), "Activated", StringComparison.OrdinalIgnoreCase);
     }
 
     public static PlanRow? ResolvePlan(string? rawPlanId, string? choosePlan, IReadOnlyList<PlanRow> plans)
