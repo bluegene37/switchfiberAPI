@@ -244,9 +244,10 @@ public static partial class ServiceOrdersEndpoints
             EmailLogWriter emailLogWriter,
             AuditWriter auditWriter,
             AuditUserCache userCache,
+            WatermarkSnapshotCache snapshotCache,
             IOutputCacheStore outputCacheStore,
             CancellationToken ct) =>
-            CreateServiceOrderAsync(ctx, db, imageStorage, emailService, emailLogWriter, auditWriter, userCache, outputCacheStore, ct))
+            CreateServiceOrderAsync(ctx, db, imageStorage, emailService, emailLogWriter, auditWriter, userCache, snapshotCache, outputCacheStore, ct))
         .DisableAntiforgery()
         .WithServiceOrderWriteRequestBody("ServiceOrder payload (application/json or multipart/form-data with optional image files)")
         .WithSummary("Create a ServiceOrder (supports application/json and multipart/form-data image uploads)")
@@ -262,9 +263,10 @@ public static partial class ServiceOrdersEndpoints
             EmailLogWriter emailLogWriter,
             AuditWriter auditWriter,
             AuditUserCache userCache,
+            WatermarkSnapshotCache snapshotCache,
             IOutputCacheStore outputCacheStore,
             CancellationToken ct) =>
-            UpdateServiceOrderAsync(id, ctx, db, imageStorage, emailService, emailLogWriter, auditWriter, userCache, outputCacheStore, ct))
+            UpdateServiceOrderAsync(id, ctx, db, imageStorage, emailService, emailLogWriter, auditWriter, userCache, snapshotCache, outputCacheStore, ct))
         .DisableAntiforgery()
         .WithServiceOrderWriteRequestBody("Partial ServiceOrder fields and/or image uploads or delete flags")
         .WithSummary("Partially update a ServiceOrder while preserving omitted fields and images")
@@ -281,9 +283,10 @@ public static partial class ServiceOrdersEndpoints
             EmailLogWriter emailLogWriter,
             AuditWriter auditWriter,
             AuditUserCache userCache,
+            WatermarkSnapshotCache snapshotCache,
             IOutputCacheStore outputCacheStore,
             CancellationToken ct) =>
-            UpdateServiceOrderAsync(id, ctx, db, imageStorage, emailService, emailLogWriter, auditWriter, userCache, outputCacheStore, ct))
+            UpdateServiceOrderAsync(id, ctx, db, imageStorage, emailService, emailLogWriter, auditWriter, userCache, snapshotCache, outputCacheStore, ct))
         .DisableAntiforgery()
         .WithServiceOrderWriteRequestBody("ServiceOrder fields and/or image uploads or delete flags")
         .WithSummary("Update a ServiceOrder safely while preserving omitted fields and images")
@@ -300,6 +303,7 @@ public static partial class ServiceOrdersEndpoints
         EmailLogWriter emailLogWriter,
         AuditWriter auditWriter,
         AuditUserCache userCache,
+        WatermarkSnapshotCache snapshotCache,
         IOutputCacheStore outputCacheStore,
         CancellationToken ct)
     {
@@ -526,6 +530,18 @@ public static partial class ServiceOrdersEndpoints
             userCache,
             ct);
 
+        await ApplySubscriberLifecycleAsync(
+            ctx,
+            conn,
+            db.CommandTimeoutSeconds,
+            created,
+            auditWriter,
+            userCache,
+            snapshotCache,
+            outputCacheStore,
+            useLegacyFallbackActor: true,
+            ct);
+
         var emailResult = await emailService.SendServiceOrderCreatedAsync(created, ct);
         ctx.Response.Headers["X-Email-Notification"] = emailResult.HeaderValue;
 
@@ -561,6 +577,7 @@ public static partial class ServiceOrdersEndpoints
         EmailLogWriter emailLogWriter,
         AuditWriter auditWriter,
         AuditUserCache userCache,
+        WatermarkSnapshotCache snapshotCache,
         IOutputCacheStore outputCacheStore,
         CancellationToken ct)
     {
@@ -801,6 +818,18 @@ public static partial class ServiceOrdersEndpoints
             userCache,
             ct,
             useLegacyFallbackActor: hasExplicitActorField);
+
+        await ApplySubscriberLifecycleAsync(
+            ctx,
+            conn,
+            db.CommandTimeoutSeconds,
+            updated,
+            auditWriter,
+            userCache,
+            snapshotCache,
+            outputCacheStore,
+            useLegacyFallbackActor: hasExplicitActorField,
+            ct);
 
         if (ShouldSendRescheduleEmail(existing.VisitStatus, updated.VisitStatus))
         {
@@ -1472,5 +1501,274 @@ public static partial class ServiceOrdersEndpoints
         public string? Image3 { get; set; }
         public string? Image4 { get; set; }
         public string? HouseFrontPicture { get; set; }
+    }
+
+    private sealed class LifecycleBillingRow
+    {
+        public int Id { get; set; }
+        public string? AccountNo { get; set; }
+        public string? Username { get; set; }
+        public string? Group { get; set; }
+        public string? BillingStatus { get; set; }
+        public string? Status { get; set; }
+    }
+
+    private static bool IsTerminalServiceOrderCompletion(string? visitStatus, string? supportStatus)
+    {
+        var visit = visitStatus?.Trim();
+        var support = supportStatus?.Trim();
+
+        return string.Equals(visit, "Done", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(visit, "Completed", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(support, "Resolved", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(support, "Closed", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? MatchLifecycleAction(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        var clean = raw.Trim().ToLowerInvariant();
+        if (clean.Contains("pullout", StringComparison.Ordinal) || clean.Contains("pull out", StringComparison.Ordinal))
+        {
+            return "Pullout";
+        }
+
+        if (clean.Contains("reconnect", StringComparison.Ordinal))
+        {
+            return "Reconnect";
+        }
+
+        if (clean.Contains("disconnect", StringComparison.Ordinal))
+        {
+            return "Disconnect";
+        }
+
+        if (clean == "retain" || clean.StartsWith("retain ", StringComparison.Ordinal))
+        {
+            return "Retain";
+        }
+
+        return null;
+    }
+
+    private static async Task ApplySubscriberLifecycleAsync(
+        HttpContext ctx,
+        SqlConnection conn,
+        int commandTimeoutSeconds,
+        ServiceOrderDto order,
+        AuditWriter auditWriter,
+        AuditUserCache userCache,
+        WatermarkSnapshotCache snapshotCache,
+        IOutputCacheStore outputCacheStore,
+        bool useLegacyFallbackActor,
+        CancellationToken ct)
+    {
+        if (!IsTerminalServiceOrderCompletion(order.VisitStatus, order.SupportStatus))
+        {
+            return;
+        }
+
+        var action = MatchLifecycleAction(order.RepairCategory) ?? MatchLifecycleAction(order.Concern);
+        if (action is null)
+        {
+            return;
+        }
+
+        var (targetBillingStatus, targetConnectionStatus, shouldDisable) = action switch
+        {
+            "Pullout" => ("Pullout", "Inactive", true),
+            "Disconnect" => ("Inactive", "Inactive", true),
+            "Reconnect" => ("Active", "Online", false),
+            "Retain" => ("Active", "Online", false),
+            _ => (null, null, false)
+        };
+
+        if (targetBillingStatus is null || targetConnectionStatus is null)
+        {
+            return;
+        }
+
+        var acct = string.IsNullOrWhiteSpace(order.AccountNumber) ? null : order.AccountNumber.Trim();
+        var uname = string.IsNullOrWhiteSpace(order.Username) ? null : order.Username.Trim();
+        if (acct is null && uname is null)
+        {
+            return;
+        }
+
+        LifecycleBillingRow? billingRow = null;
+        if (acct is not null)
+        {
+            const string byAcctSql = """
+                SELECT TOP 1
+                    ID AS Id,
+                    CAST(ACCOUNTNO AS NVARCHAR(100)) AS AccountNo,
+                    USERNAME AS Username,
+                    [GROUP] AS [Group],
+                    BILLINGSTATUS AS BillingStatus,
+                    STATUS AS Status
+                FROM dbo.BILLING_DETAILS
+                WHERE CAST(ACCOUNTNO AS NVARCHAR(100)) = @AccountNo
+                ORDER BY ID DESC;
+                """;
+            billingRow = await conn.QueryFirstOrDefaultAsync<LifecycleBillingRow>(
+                new CommandDefinition(byAcctSql, new { AccountNo = acct }, commandTimeout: commandTimeoutSeconds, cancellationToken: ct));
+        }
+
+        if (billingRow is null && uname is not null)
+        {
+            const string byUserSql = """
+                SELECT TOP 1
+                    ID AS Id,
+                    CAST(ACCOUNTNO AS NVARCHAR(100)) AS AccountNo,
+                    USERNAME AS Username,
+                    [GROUP] AS [Group],
+                    BILLINGSTATUS AS BillingStatus,
+                    STATUS AS Status
+                FROM dbo.BILLING_DETAILS
+                WHERE USERNAME = @Username
+                ORDER BY ID DESC;
+                """;
+            billingRow = await conn.QueryFirstOrDefaultAsync<LifecycleBillingRow>(
+                new CommandDefinition(byUserSql, new { Username = uname }, commandTimeout: commandTimeoutSeconds, cancellationToken: ct));
+        }
+
+        var fallbackActor = useLegacyFallbackActor
+            ? (order.ModifiedBy ?? order.UserEmail ?? order.RequestedBy)
+            : null;
+        var actor = await AuditRequestContext.ResolveActorAsync(ctx, fallbackActor, userCache, ct);
+        var actorLabel = !string.IsNullOrWhiteSpace(actor.ActorEmail)
+            ? actor.ActorEmail.Trim()
+            : (!string.IsNullOrWhiteSpace(actor.ActorName) ? actor.ActorName.Trim() : "ServiceOrderLifecycle");
+        var actorTruncated = actorLabel.Length <= 255 ? actorLabel : actorLabel[..255];
+        var radiusActor = actorLabel.Length <= 200 ? actorLabel : actorLabel[..200];
+        var manilaNow = GetManilaNow();
+
+        var billingUpdated = false;
+        if (billingRow is not null)
+        {
+            var isRetain = string.Equals(action, "Retain", StringComparison.Ordinal);
+            static string? CleanOpt(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
+
+            const string updateBillingSql = """
+                UPDATE dbo.BILLING_DETAILS
+                SET
+                    BILLINGSTATUS = @BillingStatus,
+                    STATUS = @Status,
+                    LCP = COALESCE(@NewLcp, LCP),
+                    NAP = COALESCE(@NewNap, NAP),
+                    PORT = COALESCE(@NewPort, PORT),
+                    VLAN = COALESCE(@NewVlan, VLAN),
+                    [PLAN] = COALESCE(@NewPlan, [PLAN]),
+                    [ROUTER/MODEMSN] = COALESCE(@NewRouterModemSn, [ROUTER/MODEMSN]),
+                    ROUTERMODEL = COALESCE(@RouterModel, ROUTERMODEL),
+                    MODIFIEDBY = @ModifiedBy,
+                    MODIFIEDDATE = @Now,
+                    LastModified = @Now,
+                    LastModifiedBy = @ModifiedBy
+                WHERE ID = @Id;
+                """;
+
+            var rows = await conn.ExecuteAsync(new CommandDefinition(
+                updateBillingSql,
+                new
+                {
+                    Id = billingRow.Id,
+                    BillingStatus = targetBillingStatus,
+                    Status = targetConnectionStatus,
+                    NewLcp = isRetain ? CleanOpt(order.NewLCP) : null,
+                    NewNap = isRetain ? CleanOpt(order.NewNAP) : null,
+                    NewPort = isRetain ? CleanOpt(order.NewPORT) : null,
+                    NewVlan = isRetain ? CleanOpt(order.NewVLAN) : null,
+                    NewPlan = isRetain ? CleanOpt(order.NewPLAN) : null,
+                    NewRouterModemSn = isRetain ? CleanOpt(order.NewRouterModemSN) : null,
+                    RouterModel = isRetain ? CleanOpt(order.RouterModel) : null,
+                    ModifiedBy = actorTruncated,
+                    Now = manilaNow
+                },
+                commandTimeout: commandTimeoutSeconds,
+                cancellationToken: ct));
+
+            billingUpdated = rows > 0;
+        }
+
+        var resolvedUsername = uname ?? (string.IsNullOrWhiteSpace(billingRow?.Username) ? null : billingRow.Username.Trim());
+        var radiusUpdated = false;
+        if (!string.IsNullOrWhiteSpace(resolvedUsername))
+        {
+            var restoreGroup = !shouldDisable &&
+                !string.IsNullOrWhiteSpace(billingRow?.Group) &&
+                !string.Equals(billingRow.Group.Trim(), "Disconnected", StringComparison.OrdinalIgnoreCase)
+                ? billingRow.Group.Trim()
+                : null;
+
+            const string updateRadiusSql = """
+                UPDATE dbo.RadiusUser
+                SET
+                    disabled = @Disabled,
+                    [group] = CASE
+                        WHEN @Disabled = 0 AND LOWER(LTRIM(RTRIM(ISNULL([group], N'')))) = N'disconnected' AND @RestoreGroup IS NOT NULL
+                            THEN @RestoreGroup
+                        ELSE [group]
+                    END,
+                    DateModified = @Now,
+                    ModifiedBy = @ModifiedBy
+                WHERE name = @Username;
+                """;
+
+            var rRows = await conn.ExecuteAsync(new CommandDefinition(
+                updateRadiusSql,
+                new
+                {
+                    Disabled = shouldDisable ? 1 : 0,
+                    RestoreGroup = restoreGroup,
+                    Now = manilaNow,
+                    ModifiedBy = radiusActor,
+                    Username = resolvedUsername
+                },
+                commandTimeout: commandTimeoutSeconds,
+                cancellationToken: ct));
+
+            radiusUpdated = rRows > 0;
+        }
+
+        if (billingUpdated || radiusUpdated)
+        {
+            snapshotCache.Invalidate("BillingDetails");
+            snapshotCache.Invalidate("RadiusUser");
+            await outputCacheStore.EvictByTagAsync(BillingDetailsEndpoints.BillingDetailsCacheTag, ct);
+            await outputCacheStore.EvictByTagAsync(RadiusUserEndpoints.RadiusUserCacheTag, ct);
+
+            await auditWriter.WriteDirectAsync(
+                new AuditLogInsert(
+                    EntityName: "BillingDetails",
+                    RecordId: (billingRow?.Id ?? order.Id).ToString(CultureInfo.InvariantCulture),
+                    RecordKey: billingRow?.AccountNo ?? acct,
+                    SecondaryKey: resolvedUsername,
+                    Action: "SO_SUBSCRIBER_LIFECYCLE",
+                    ChangedFields: "BILLINGSTATUS,STATUS,disabled",
+                    ChangesJson: JsonSerializer.Serialize(new
+                    {
+                        ServiceOrderId = order.Id,
+                        LifecycleAction = action,
+                        BillingStatus = targetBillingStatus,
+                        ConnectionStatus = targetConnectionStatus,
+                        Disabled = shouldDisable,
+                        BillingUpdated = billingUpdated,
+                        RadiusUpdated = radiusUpdated
+                    }),
+                    ActorId: actor.ActorId,
+                    ActorEmail: actor.ActorEmail,
+                    ActorName: actor.ActorName,
+                    Source: AuditRequestContext.ResolveSource(ctx),
+                    IpAddress: AuditRequestContext.ResolveClientIp(ctx),
+                    UserAgent: AuditRequestContext.ResolveUserAgent(ctx),
+                    OccurredAtUtc: DateTime.UtcNow,
+                    CaptureMethod: "API_V2"),
+                ct);
+        }
     }
 }

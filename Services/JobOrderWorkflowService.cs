@@ -411,43 +411,56 @@ public sealed class JobOrderWorkflowService
             var rawAcctNo = jo.AccountNo?.Trim();
             var existingBilling = await FindExistingBillingAsync(conn, username, rawAcctNo, ct);
 
+            var manilaNow = GetManilaNow();
+            var today = manilaNow.Date;
+            var resolvedDateInstalled = jo.DateInstalled ?? jo.InstallationDate ?? today;
+            if (!jo.DateInstalled.HasValue)
+            {
+                await conn.ExecuteAsync(new CommandDefinition(
+                    "UPDATE dbo.JobOrder SET DateInstalled = @DateInstalled, installationdate = COALESCE(installationdate, @DateInstalled) WHERE Id = @Id;",
+                    new { Id = jo.Id, DateInstalled = resolvedDateInstalled },
+                    commandTimeout: _db.CommandTimeoutSeconds,
+                    cancellationToken: ct));
+                joUpdated = true;
+            }
+
             var billingCreated = false;
+            var billingUpdated = false;
             var billingId = existingBilling?.Id;
-            var effectiveAccountNo = existingBilling?.AccountNo ?? rawAcctNo;
+            var effectiveAccountNo = FirstNonEmpty(existingBilling?.AccountNo, rawAcctNo);
             var planDisplayName = resolvedPlan?.Name ?? FirstNonEmpty(jo.ChoosePlan, jo.PlanId);
             var derivedGroup = DeriveRadiusGroup(planDisplayName);
 
+            if (string.IsNullOrWhiteSpace(effectiveAccountNo))
+            {
+                effectiveAccountNo = await AllocateNextAccountNoAsync(conn, ct);
+            }
+
+            if (!string.IsNullOrWhiteSpace(effectiveAccountNo) && string.IsNullOrWhiteSpace(jo.AccountNo))
+            {
+                await conn.ExecuteAsync(new CommandDefinition(
+                    "UPDATE dbo.JobOrder SET AccountNo = @AccountNo WHERE Id = @Id;",
+                    new { Id = jo.Id, AccountNo = effectiveAccountNo },
+                    commandTimeout: _db.CommandTimeoutSeconds,
+                    cancellationToken: ct));
+                joUpdated = true;
+            }
+
+            if (existingBilling is not null &&
+                string.IsNullOrWhiteSpace(existingBilling.AccountNo) &&
+                !string.IsNullOrWhiteSpace(effectiveAccountNo))
+            {
+                await conn.ExecuteAsync(new CommandDefinition(
+                    "UPDATE dbo.BILLING_DETAILS SET ACCOUNTNO = @AccountNo, MODIFIEDDATE = @Now, LastModified = @Now WHERE ID = @Id;",
+                    new { Id = existingBilling.Id, AccountNo = effectiveAccountNo, Now = manilaNow },
+                    commandTimeout: _db.CommandTimeoutSeconds,
+                    cancellationToken: ct));
+                billingUpdated = true;
+            }
+
             if (existingBilling is null)
             {
-                var isNumericAccountCol = await IsBillingAccountNoNumericAsync(conn, ct);
-                if (isNumericAccountCol &&
-                    (string.IsNullOrWhiteSpace(effectiveAccountNo) ||
-                     !long.TryParse(effectiveAccountNo, NumberStyles.None, CultureInfo.InvariantCulture, out _)))
-                {
-                    var nextAcct = await conn.ExecuteScalarAsync<long>(new CommandDefinition(
-                        "SELECT ISNULL(MAX(TRY_CAST(ACCOUNTNO AS BIGINT)), 202300000) + 1 FROM dbo.BILLING_DETAILS;",
-                        commandTimeout: 15,
-                        cancellationToken: ct));
-                    effectiveAccountNo = nextAcct.ToString(CultureInfo.InvariantCulture);
-
-                    if (string.IsNullOrWhiteSpace(jo.AccountNo))
-                    {
-                        await conn.ExecuteAsync(new CommandDefinition(
-                            "UPDATE dbo.JobOrder SET AccountNo = @AccountNo WHERE Id = @Id;",
-                            new { Id = jo.Id, AccountNo = effectiveAccountNo },
-                            commandTimeout: _db.CommandTimeoutSeconds,
-                            cancellationToken: ct));
-                        joUpdated = true;
-                    }
-                }
-
-                var manilaNow = GetManilaNow();
-                var today = manilaNow.Date;
-                var monthEnd = new DateTime(today.Year, today.Month, DateTime.DaysInMonth(today.Year, today.Month));
-                var remainingDays = Math.Max(0, (monthEnd - today).Days);
-                var proratedBalance = resolvedPlan is not null
-                    ? decimal.Round((resolvedPlan.Amount / 30m) * remainingDays, 2)
-                    : 0m;
+                var initialBalance = ParseInstallationFee(jo.InstallationFee);
 
                 var fullName = JobOrderContractPdfService.BuildPrintedFullName(
                     jo.FirstName,
@@ -455,7 +468,7 @@ public sealed class JobOrderWorkflowService
                     jo.LastName);
                 var email = FirstNonEmpty(jo.ApplicantEmailAddress, jo.EmailAddress);
                 var actorName = FirstNonEmpty(actor.ActorEmail, actor.ActorName, jo.ModifiedBy, "System");
-                var dateInstalled = jo.DateInstalled ?? jo.InstallationDate ?? today;
+                var dateInstalled = resolvedDateInstalled;
                 int? billingDay = int.TryParse(jo.BillingDay?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedDay)
                     ? parsedDay
                     : null;
@@ -497,7 +510,7 @@ public sealed class JobOrderWorkflowService
                         Location = Truncate(jo.Location, 500),
                         Plan = Truncate(planDisplayName, 200),
                         Provider = Truncate(FirstNonEmpty(jo.Provider, "SWITCH"), 200),
-                        AccountBalance = proratedBalance,
+                        AccountBalance = initialBalance,
                         BalanceUpdateDate = manilaNow,
                         Username = username,
                         ConnectionType = Truncate(jo.ConnectionType, 100),
@@ -549,7 +562,7 @@ public sealed class JobOrderWorkflowService
                 if (existingRadiusId is null)
                 {
                     var radiusId = await AllocateRadiusIdAsync(conn, jo.Id, effectiveAccountNo, ct);
-                    var manilaNow = GetManilaNow();
+                    var radiusNow = GetManilaNow();
                     var actorName = Truncate(FirstNonEmpty(actor.ActorEmail, actor.ActorName, jo.ModifiedBy, "System"), 200) ?? "System";
 
                     const string insertRadiusSql = """
@@ -570,7 +583,7 @@ public sealed class JobOrderWorkflowService
                             Id = radiusId,
                             Group = Truncate(derivedGroup, 200) ?? string.Empty,
                             Name = Truncate(username, 100) ?? string.Empty,
-                            Now = manilaNow,
+                            Now = radiusNow,
                             ModifiedBy = actorName
                         },
                         commandTimeout: _db.CommandTimeoutSeconds,
@@ -580,10 +593,10 @@ public sealed class JobOrderWorkflowService
                 }
             }
 
-            if (billingCreated || radiusCreated || joUpdated)
-            {
-                await InvalidateCachesAsync(evictJobOrders: joUpdated, evictSubscribers: billingCreated || radiusCreated, ct);
+            await InvalidateCachesAsync(evictJobOrders: true, evictSubscribers: true, ct);
 
+            if (billingCreated || billingUpdated || radiusCreated || joUpdated)
+            {
                 await _auditWriter.WriteDirectAsync(
                     new AuditLogInsert(
                         EntityName: "JobOrder",
@@ -595,6 +608,7 @@ public sealed class JobOrderWorkflowService
                         ChangesJson: JsonSerializer.Serialize(new
                         {
                             BillingCreated = billingCreated,
+                            BillingUpdated = billingUpdated,
                             RadiusCreated = radiusCreated
                         }),
                         ActorId: actor.ActorId,
@@ -716,7 +730,7 @@ public sealed class JobOrderWorkflowService
                 Username, Provider, ConnectionType, ModemRouterSN, Ip,
                 LcpId, NapId, PortId, VlanId, LcpnapId, LcpnapportId,
                 Lcp, Nap, Port, Vlan, Lcnap, LCPNAPPORT AS Lcpnapport,
-                RouterModel, BillingDay, BillingStatus, UsageType, Renter,
+                RouterModel, BillingDay, BillingStatus, InstallationFee, UsageType, Renter,
                 ReferredBy, ReferrersAccountNumber, AddressCoordinates, ModifiedBy
             FROM dbo.JobOrder
             WHERE Id = @Id;
@@ -773,22 +787,43 @@ public sealed class JobOrderWorkflowService
             cancellationToken: ct));
     }
 
-    private static async Task<bool> IsBillingAccountNoNumericAsync(SqlConnection conn, CancellationToken ct)
+    private static async Task<string> AllocateNextAccountNoAsync(SqlConnection conn, CancellationToken ct)
     {
         const string sql = """
-            SELECT TOP 1 DATA_TYPE
-            FROM INFORMATION_SCHEMA.COLUMNS
-            WHERE TABLE_SCHEMA = 'dbo'
-              AND TABLE_NAME = 'BILLING_DETAILS'
-              AND COLUMN_NAME = 'ACCOUNTNO';
+            SELECT ISNULL(MAX(v), 202300000) + 1
+            FROM (
+                SELECT TRY_CAST(ACCOUNTNO AS BIGINT) AS v FROM dbo.BILLING_DETAILS
+                UNION ALL
+                SELECT TRY_CAST(AccountNo AS BIGINT) AS v FROM dbo.JobOrder
+            ) t;
             """;
 
-        var dataType = await conn.QueryFirstOrDefaultAsync<string?>(new CommandDefinition(
+        var nextAcct = await conn.ExecuteScalarAsync<long>(new CommandDefinition(
             sql,
-            commandTimeout: 10,
+            commandTimeout: 15,
             cancellationToken: ct));
+        return nextAcct.ToString(CultureInfo.InvariantCulture);
+    }
 
-        return dataType?.ToLowerInvariant() is "bigint" or "int" or "smallint" or "tinyint" or "numeric" or "decimal";
+    private static decimal ParseInstallationFee(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return 0m;
+        }
+
+        var cleaned = raw
+            .Replace("₱", string.Empty, StringComparison.Ordinal)
+            .Replace("PHP", string.Empty, StringComparison.OrdinalIgnoreCase)
+            .Replace(",", string.Empty, StringComparison.Ordinal)
+            .Trim();
+
+        if (!decimal.TryParse(cleaned, NumberStyles.Any, CultureInfo.InvariantCulture, out var parsed) || parsed <= 0m)
+        {
+            return 0m;
+        }
+
+        return decimal.Round(parsed, 2);
     }
 
     private static async Task<string> AllocateRadiusIdAsync(
@@ -1064,6 +1099,7 @@ public sealed class JobOrderWorkflowService
         public string? RouterModel { get; set; }
         public string? BillingDay { get; set; }
         public string? BillingStatus { get; set; }
+        public string? InstallationFee { get; set; }
         public string? UsageType { get; set; }
         public string? Renter { get; set; }
         public string? ReferredBy { get; set; }
