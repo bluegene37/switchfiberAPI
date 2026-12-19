@@ -8,6 +8,21 @@ public sealed class SecurityOptions
     public int SettingsSessionMinutes { get; set; } = 20;
 }
 
+public sealed class GpsAuthOptions
+{
+    public const string SectionName = "GpsAuth";
+
+    public bool Enabled { get; set; } = true;
+    public bool RequireBearerForMobile { get; set; } = true;
+    public string JwksUrl { get; set; } = string.Empty;
+    public string PublicKeyPemPath { get; set; } = string.Empty;
+    public string PublicKeyPem { get; set; } = string.Empty;
+    public string[] AllowedAudiences { get; set; } = ["switch-api", "powersync"];
+    public string Hs256SigningKey { get; set; } = string.Empty;
+    public int JwksCacheSeconds { get; set; } = 300;
+    public int ClockSkewSeconds { get; set; } = 0;
+}
+
 public sealed class CachingOptions
 {
     public const string SectionName = "Caching";

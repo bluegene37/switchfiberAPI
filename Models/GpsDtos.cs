@@ -81,6 +81,8 @@ public sealed class GpsRoutePointDto
     public short? HeadingDeg { get; set; }
     public byte? BatteryPct { get; set; }
     public byte Flags { get; set; }
+    public bool IsMocked => (Flags & 2) != 0;
+    public bool IsOfflineBackfill => (Flags & 8) != 0;
     public string? EntityType { get; set; }
     public int? EntityId { get; set; }
 }

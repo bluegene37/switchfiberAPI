@@ -25,6 +25,7 @@ builder.Services.Configure<CorsOptions>(builder.Configuration.GetSection(CorsOpt
 builder.Services.Configure<AuditOptions>(builder.Configuration.GetSection(AuditOptions.SectionName));
 builder.Services.Configure<ImagesOptions>(builder.Configuration.GetSection(ImagesOptions.SectionName));
 builder.Services.Configure<SecurityOptions>(builder.Configuration.GetSection(SecurityOptions.SectionName));
+builder.Services.Configure<GpsAuthOptions>(builder.Configuration.GetSection(GpsAuthOptions.SectionName));
 builder.Services.Configure<EmailOptions>(builder.Configuration.GetSection(EmailOptions.SectionName));
 builder.Services.Configure<ResendOptions>(builder.Configuration.GetSection(ResendOptions.SectionName));
 builder.Services.Configure<SmsOptions>(builder.Configuration.GetSection(SmsOptions.SectionName));
@@ -48,6 +49,12 @@ builder.Services.AddHttpClient("Itexmo");
 builder.Services.AddHttpClient("Semaphore");
 builder.Services.AddHttpClient("M360");
 builder.Services.AddHttpClient("IntegrationHealth");
+builder.Services.AddHttpClient(GpsBearerAuthService.JwksHttpClientName, client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(5);
+});
+builder.Services.AddSingleton<GpsBearerAuthService>();
+builder.Services.AddSingleton<IGpsRepository, SqlGpsRepository>();
 builder.Services.AddSingleton<TransactionalEmailService>();
 builder.Services.AddSingleton<SmsService>();
 builder.Services.AddSingleton<JobOrderContractPdfService>();
@@ -242,6 +249,26 @@ app.Use(async (context, next) =>
 
 app.UseCors("SwitchCors");
 app.UseResponseCompression();
+app.Use(async (context, next) =>
+{
+    if (GpsEndpoints.RequiresBearerAuthCheck(context.Request))
+    {
+        var gpsAuth = context.RequestServices.GetRequiredService<GpsBearerAuthService>();
+        var validation = await gpsAuth.ValidateHttpContextAsync(context, context.RequestAborted);
+        if (!validation.Valid)
+        {
+            await GpsBearerAuthService.WriteFailureAsync(context, validation);
+            return;
+        }
+
+        if (validation.Claims is not null)
+        {
+            context.Items[GpsBearerAuthService.ClaimsItemKey] = validation.Claims;
+        }
+    }
+
+    await next();
+});
 app.UseOutputCache();
 
 app.MapOpenApi("/openapi/{documentName}.json");
@@ -333,3 +360,5 @@ app.MapServicesEndpoints();
 app.MapInventoryEndpoints();
 
 app.Run();
+
+public partial class Program;

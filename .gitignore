@@ -5,6 +5,7 @@ publish/
 *.suo
 .vs/
 Logs/
+TestResults/
 appsettings.Development.json
 appsettings.Staging.json
 appsettings.Production.json

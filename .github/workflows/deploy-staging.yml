@@ -29,6 +29,9 @@ jobs:
           dotnet restore SwitchReadApi.csproj
           dotnet build SwitchReadApi.csproj --configuration Release --no-restore
 
+      - name: Run GPS & API v2 tests
+        run: dotnet test tests/SwitchReadApi.Tests/SwitchReadApi.Tests.csproj --configuration Release
+
   deploy-staging:
     name: Deploy to SwitchReadApiStaging (IIS)
     needs: validate

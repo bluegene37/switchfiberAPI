@@ -31,5 +31,8 @@ jobs:
       - name: Build SwitchReadApi (Release)
         run: dotnet build SwitchReadApi.csproj --configuration Release --no-restore
 
+      - name: Run GPS & API v2 tests
+        run: dotnet test tests/SwitchReadApi.Tests/SwitchReadApi.Tests.csproj --configuration Release
+
       - name: Verify publish output
         run: dotnet publish SwitchReadApi.csproj --configuration Release --no-build --no-self-contained -o ./publish-check
