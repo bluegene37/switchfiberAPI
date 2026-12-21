@@ -25,6 +25,7 @@ builder.Services.Configure<CorsOptions>(builder.Configuration.GetSection(CorsOpt
 builder.Services.Configure<AuditOptions>(builder.Configuration.GetSection(AuditOptions.SectionName));
 builder.Services.Configure<ImagesOptions>(builder.Configuration.GetSection(ImagesOptions.SectionName));
 builder.Services.Configure<SecurityOptions>(builder.Configuration.GetSection(SecurityOptions.SectionName));
+builder.Services.Configure<PasswordAuthOptions>(builder.Configuration.GetSection(PasswordAuthOptions.SectionName));
 builder.Services.Configure<GpsAuthOptions>(builder.Configuration.GetSection(GpsAuthOptions.SectionName));
 builder.Services.Configure<EmailOptions>(builder.Configuration.GetSection(EmailOptions.SectionName));
 builder.Services.Configure<ResendOptions>(builder.Configuration.GetSection(ResendOptions.SectionName));
@@ -56,6 +57,10 @@ builder.Services.AddHttpClient(GpsBearerAuthService.JwksHttpClientName, client =
 builder.Services.AddSingleton<GpsBearerAuthService>();
 builder.Services.AddSingleton<IGpsRepository, SqlGpsRepository>();
 builder.Services.AddSingleton<TransactionalEmailService>();
+builder.Services.AddSingleton<IPasswordLifecycleRepository, SqlPasswordLifecycleRepository>();
+builder.Services.AddSingleton<IPasswordEmailSender, TransactionalPasswordEmailSender>();
+builder.Services.AddSingleton<IPasswordTelemetrySink, DefaultPasswordTelemetrySink>();
+builder.Services.AddSingleton<PasswordLifecycleService>();
 builder.Services.AddSingleton<SmsService>();
 builder.Services.AddSingleton<JobOrderContractPdfService>();
 builder.Services.AddSingleton<JobOrderWorkflowService>();
@@ -355,6 +360,7 @@ app.MapWorkClocksEndpoints();
 app.MapSmsEndpoints();
 app.MapEmailEndpoints();
 app.MapIntegrationSettingsEndpoints();
+app.MapAuthPasswordEndpoints();
 app.MapGpsEndpoints();
 app.MapServicesEndpoints();
 app.MapInventoryEndpoints();

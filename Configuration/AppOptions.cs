@@ -8,6 +8,18 @@ public sealed class SecurityOptions
     public int SettingsSessionMinutes { get; set; } = 20;
 }
 
+public sealed class PasswordAuthOptions
+{
+    public const string SectionName = "PasswordAuth";
+
+    public string ResetBaseUrl { get; set; } = string.Empty;
+    public int ForgotPasswordTtlMinutes { get; set; } = 30;
+    public int AdminResetTtlMinutes { get; set; } = 60;
+    public int NewAccountSetupTtlHours { get; set; } = 24;
+    public int ResetCooldownSeconds { get; set; } = 60;
+    public bool SendPasswordChangedConfirmationEmail { get; set; } = true;
+}
+
 public sealed class GpsAuthOptions
 {
     public const string SectionName = "GpsAuth";
