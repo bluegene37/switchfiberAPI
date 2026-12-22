@@ -8,6 +8,7 @@ using SwitchReadApi.Audit;
 using SwitchReadApi.Common;
 using SwitchReadApi.Data;
 using SwitchReadApi.Endpoints;
+using SwitchReadApi.Infrastructure;
 using SwitchReadApi.Models;
 
 namespace SwitchReadApi.Services;
@@ -2811,7 +2812,7 @@ public sealed class InventoryService
             req.QuantityInput, req.InputUnit, req.SerialNumber, req.ActionType, req.Status,
             req.Remarks, effectiveUserId, actor, ct);
 
-        await MirrorOrderMaterialsToLegacyColumnsTxAsync(conn, tx, entityType, req.EntityId, ct);
+        await MirrorOrderMaterialsToLegacyColumnsTxAsync(conn, tx, entityType, req.EntityId, actor, ct);
         await tx.CommitAsync(ct);
 
         await EvictCachesAsync(entityType == "JOB_ORDER", entityType == "SERVICE_ORDER", ct);
@@ -2882,7 +2883,7 @@ public sealed class InventoryService
             }
         }
 
-        await MirrorOrderMaterialsToLegacyColumnsTxAsync(conn, tx, entityType, entityId, ct);
+        await MirrorOrderMaterialsToLegacyColumnsTxAsync(conn, tx, entityType, entityId, actor, ct);
         await tx.CommitAsync(ct);
 
         await EvictCachesAsync(entityType == "JOB_ORDER", entityType == "SERVICE_ORDER", ct);
@@ -2927,7 +2928,7 @@ public sealed class InventoryService
                 actor.UserId, actor, ct);
         }
 
-        await MirrorOrderMaterialsToLegacyColumnsTxAsync(conn, tx, entityType, entityId, ct);
+        await MirrorOrderMaterialsToLegacyColumnsTxAsync(conn, tx, entityType, entityId, actor, ct);
         await tx.CommitAsync(ct);
 
         await EvictCachesAsync(entityType == "JOB_ORDER", entityType == "SERVICE_ORDER", ct);
@@ -3903,6 +3904,7 @@ public sealed class InventoryService
         SqlTransaction tx,
         string entityType,
         int entityId,
+        InventoryActorContext actor,
         CancellationToken ct)
     {
         var topLines = (await conn.QueryAsync<(string DisplayName, decimal QuantityBase)>(new CommandDefinition("""
@@ -3943,8 +3945,15 @@ public sealed class InventoryService
             }
         }
 
+        var manilaNow = ManilaTime.Now();
+        var actorLabel = !string.IsNullOrWhiteSpace(actor.Email)
+            ? actor.Email.Trim()
+            : (!string.IsNullOrWhiteSpace(actor.FullName) ? actor.FullName.Trim() : null);
+        p.Add("ManilaNow", manilaNow, DbType.DateTime);
+
         if (entityType == "JOB_ORDER")
         {
+            p.Add("Actor", TrimOrNull(actorLabel, 255), DbType.String, size: 255);
             const string joUpdateSql = """
                 UPDATE dbo.JobOrder
                 SET ItemName1 = @Name1, ItemQuantity1 = @Qty1,
@@ -3956,13 +3965,16 @@ public sealed class InventoryService
                     ItemName7 = @Name7, ItemQuantity7 = @Qty7,
                     ItemName8 = @Name8, ItemQuantity8 = @Qty8,
                     ItemName9 = @Name9, ItemQuantity9 = @Qty9,
-                    ItemName10 = @Name10, ItemQuantity10 = @Qty10
+                    ItemName10 = @Name10, ItemQuantity10 = @Qty10,
+                    ModifiedDate = @ManilaNow,
+                    ModifiedBy = COALESCE(NULLIF(@Actor, N''), ModifiedBy)
                 WHERE Id = @EntityId;
                 """;
             await conn.ExecuteAsync(new CommandDefinition(joUpdateSql, p, transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
         }
         else
         {
+            p.Add("Actor", TrimOrNull(actorLabel, 100), DbType.String, size: 100);
             const string soUpdateSql = """
                 UPDATE dbo.ServiceOrders
                 SET ItemName1 = @Name1, ItemQuantity1 = @Qty1,
@@ -3974,7 +3986,9 @@ public sealed class InventoryService
                     ItemName7 = @Name7, ItemQuantity7 = @Qty7,
                     ItemName8 = @Name8, ItemQuantity8 = @Qty8,
                     ItemName9 = @Name9, ItemQuantity9 = @Qty9,
-                    ItemName10 = @Name10, ItemQuantity10 = @Qty10
+                    ItemName10 = @Name10, ItemQuantity10 = @Qty10,
+                    ModifiedDate = @ManilaNow,
+                    ModifiedBy = COALESCE(NULLIF(@Actor, N''), ModifiedBy)
                 WHERE id = @EntityId;
                 """;
             await conn.ExecuteAsync(new CommandDefinition(soUpdateSql, p, transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));

@@ -10,6 +10,7 @@ using Microsoft.Data.SqlClient;
 using SwitchReadApi.Audit;
 using SwitchReadApi.Common;
 using SwitchReadApi.Data;
+using SwitchReadApi.Infrastructure;
 using SwitchReadApi.Models;
 
 namespace SwitchReadApi.Endpoints;
@@ -358,7 +359,7 @@ public static partial class StatusEndpoints
             var insertSql = $"""
                 INSERT INTO {TableName} (code, [type], [name], description, createdby, createddate, isenabled, color)
                 OUTPUT {OutputInsertedColumns}
-                VALUES (@Code, @Type, @Name, @Description, @CreatedBy, GETUTCDATE(), @IsEnabled, @Color);
+                VALUES (@Code, @Type, @Name, @Description, @CreatedBy, @ManilaNow, @IsEnabled, @Color);
                 """;
 
             await using var conn = db.CreateWriteConnection();
@@ -366,6 +367,7 @@ public static partial class StatusEndpoints
 
             StatusDto? created = null;
             var currentCode = codeToInsert;
+            var manilaNow = ManilaTime.Now();
             for (var attempt = 0; attempt < 2; attempt++)
             {
                 var parameters = new DynamicParameters();
@@ -374,6 +376,7 @@ public static partial class StatusEndpoints
                 parameters.Add("Name", trimmedName, DbType.String, size: 300);
                 parameters.Add("Description", trimmedDesc, DbType.String, size: 1000);
                 parameters.Add("CreatedBy", trimmedCreatedBy, DbType.String, size: 50);
+                parameters.Add("ManilaNow", manilaNow, DbType.DateTime);
                 parameters.Add("IsEnabled", isEnabled, DbType.Boolean);
                 parameters.Add("Color", normalizedColor, DbType.String, size: 50);
 

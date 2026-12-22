@@ -6,6 +6,7 @@ using QuestPDF.Fluent;
 using QuestPDF.Helpers;
 using QuestPDF.Infrastructure;
 using SwitchReadApi.Configuration;
+using SwitchReadApi.Infrastructure;
 
 namespace SwitchReadApi.Services;
 
@@ -646,16 +647,5 @@ public sealed partial class JobOrderContractPdfService
         return false;
     }
 
-    private static DateTime GetManilaNow()
-    {
-        try
-        {
-            var tz = TimeZoneInfo.FindSystemTimeZoneById("Singapore Standard Time");
-            return TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, tz);
-        }
-        catch (TimeZoneNotFoundException)
-        {
-            return DateTime.UtcNow.AddHours(8);
-        }
-    }
+    private static DateTime GetManilaNow() => ManilaTime.Now();
 }

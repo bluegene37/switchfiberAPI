@@ -10,6 +10,7 @@ using SwitchReadApi.Audit;
 using SwitchReadApi.Common;
 using SwitchReadApi.Data;
 using SwitchReadApi.Endpoints;
+using SwitchReadApi.Infrastructure;
 
 namespace SwitchReadApi.Services;
 
@@ -395,65 +396,102 @@ public sealed class JobOrderWorkflowService
             var resolvedPlanIdStr = resolvedPlan is not null
                 ? resolvedPlan.Id.ToString(CultureInfo.InvariantCulture)
                 : jo.PlanId;
-
-            if (resolvedPlan is not null &&
-                !string.Equals(jo.PlanId?.Trim(), resolvedPlanIdStr, StringComparison.Ordinal))
-            {
-                const string fixPlanSql = "UPDATE dbo.JobOrder SET PlanId = @PlanId WHERE Id = @Id;";
-                await conn.ExecuteAsync(new CommandDefinition(
-                    fixPlanSql,
-                    new { Id = jo.Id, PlanId = resolvedPlanIdStr },
-                    commandTimeout: _db.CommandTimeoutSeconds,
-                    cancellationToken: ct));
-                joUpdated = true;
-            }
+            var planNeedsUpdate = resolvedPlan is not null &&
+                !string.Equals(jo.PlanId?.Trim(), resolvedPlanIdStr, StringComparison.Ordinal);
 
             var username = Truncate(jo.Username, 200);
             var rawAcctNo = jo.AccountNo?.Trim();
             var existingBilling = await FindExistingBillingAsync(conn, username, rawAcctNo, ct);
 
-            var manilaNow = GetManilaNow();
+            var manilaNow = ManilaTime.Now();
             var today = manilaNow.Date;
             var resolvedDateInstalled = jo.DateInstalled ?? jo.InstallationDate ?? today;
-            if (!jo.DateInstalled.HasValue)
-            {
-                await conn.ExecuteAsync(new CommandDefinition(
-                    "UPDATE dbo.JobOrder SET DateInstalled = @DateInstalled, installationdate = COALESCE(installationdate, @DateInstalled) WHERE Id = @Id;",
-                    new { Id = jo.Id, DateInstalled = resolvedDateInstalled },
-                    commandTimeout: _db.CommandTimeoutSeconds,
-                    cancellationToken: ct));
-                joUpdated = true;
-            }
+            var dateInstalledNeedsUpdate = !jo.DateInstalled.HasValue;
+            var actorForUpdate = Truncate(FirstNonEmpty(actor.ActorEmail, actor.ActorName), 255);
 
             var billingCreated = false;
             var billingUpdated = false;
             var billingId = existingBilling?.Id;
-            var effectiveAccountNo = FirstNonEmpty(existingBilling?.AccountNo, rawAcctNo);
-            var planDisplayName = resolvedPlan?.Name ?? FirstNonEmpty(jo.ChoosePlan, jo.PlanId);
-            var derivedGroup = DeriveRadiusGroup(planDisplayName);
-
-            if (string.IsNullOrWhiteSpace(effectiveAccountNo))
+            var billingAcctNo = existingBilling?.AccountNo?.Trim();
+            string effectiveAccountNo;
+            if (IsValidNumericAccountNo(billingAcctNo))
+            {
+                effectiveAccountNo = billingAcctNo!;
+            }
+            else if (IsValidNumericAccountNo(rawAcctNo))
+            {
+                effectiveAccountNo = rawAcctNo!;
+            }
+            else
             {
                 effectiveAccountNo = await AllocateNextAccountNoAsync(conn, ct);
             }
 
-            if (!string.IsNullOrWhiteSpace(effectiveAccountNo) && string.IsNullOrWhiteSpace(jo.AccountNo))
+            var planDisplayName = resolvedPlan?.Name ?? FirstNonEmpty(jo.ChoosePlan, jo.PlanId);
+            var derivedGroup = DeriveRadiusGroup(planDisplayName);
+            var accountNoNeedsUpdate = !string.Equals(jo.AccountNo?.Trim(), effectiveAccountNo, StringComparison.Ordinal);
+
+            if (planNeedsUpdate || dateInstalledNeedsUpdate || accountNoNeedsUpdate)
             {
+                var setClauses = new List<string>(6);
+                var joParams = new DynamicParameters();
+                joParams.Add("Id", jo.Id, DbType.Int32);
+                joParams.Add("Now", manilaNow, DbType.DateTime);
+                joParams.Add("Actor", actorForUpdate, DbType.String, size: 255);
+
+                if (planNeedsUpdate)
+                {
+                    setClauses.Add("PlanId = @PlanId");
+                    joParams.Add("PlanId", resolvedPlanIdStr, DbType.String, size: 100);
+                }
+
+                if (dateInstalledNeedsUpdate)
+                {
+                    setClauses.Add("DateInstalled = @DateInstalled");
+                    setClauses.Add("installationdate = COALESCE(installationdate, @DateInstalled)");
+                    joParams.Add("DateInstalled", resolvedDateInstalled, DbType.DateTime);
+                }
+
+                if (accountNoNeedsUpdate)
+                {
+                    setClauses.Add("AccountNo = @AccountNo");
+                    joParams.Add("AccountNo", effectiveAccountNo, DbType.String, size: 50);
+                }
+
+                setClauses.Add("ModifiedDate = @Now");
+                setClauses.Add("ModifiedBy = COALESCE(NULLIF(@Actor, N''), ModifiedBy)");
+
+                var updateJoSql = $"UPDATE dbo.JobOrder SET {string.Join(", ", setClauses)} WHERE Id = @Id;";
                 await conn.ExecuteAsync(new CommandDefinition(
-                    "UPDATE dbo.JobOrder SET AccountNo = @AccountNo WHERE Id = @Id;",
-                    new { Id = jo.Id, AccountNo = effectiveAccountNo },
+                    updateJoSql,
+                    joParams,
                     commandTimeout: _db.CommandTimeoutSeconds,
                     cancellationToken: ct));
                 joUpdated = true;
             }
 
             if (existingBilling is not null &&
-                string.IsNullOrWhiteSpace(existingBilling.AccountNo) &&
-                !string.IsNullOrWhiteSpace(effectiveAccountNo))
+                !IsValidNumericAccountNo(existingBilling.AccountNo) &&
+                IsValidNumericAccountNo(effectiveAccountNo))
             {
+                const string healBillingSql = """
+                    UPDATE dbo.BILLING_DETAILS
+                    SET ACCOUNTNO = @AccountNo,
+                        MODIFIEDDATE = @Now,
+                        MODIFIEDBY = COALESCE(NULLIF(@Actor, N''), MODIFIEDBY),
+                        LastModified = @Now,
+                        LastModifiedBy = COALESCE(NULLIF(@Actor, N''), LastModifiedBy)
+                    WHERE ID = @Id;
+                    """;
                 await conn.ExecuteAsync(new CommandDefinition(
-                    "UPDATE dbo.BILLING_DETAILS SET ACCOUNTNO = @AccountNo, MODIFIEDDATE = @Now, LastModified = @Now WHERE ID = @Id;",
-                    new { Id = existingBilling.Id, AccountNo = effectiveAccountNo, Now = manilaNow },
+                    healBillingSql,
+                    new
+                    {
+                        Id = existingBilling.Id,
+                        AccountNo = effectiveAccountNo,
+                        Now = manilaNow,
+                        Actor = actorForUpdate
+                    },
                     commandTimeout: _db.CommandTimeoutSeconds,
                     cancellationToken: ct));
                 billingUpdated = true;
@@ -594,10 +632,9 @@ public sealed class JobOrderWorkflowService
                 }
             }
 
-            await InvalidateCachesAsync(evictJobOrders: true, evictSubscribers: true, ct);
-
             if (billingCreated || billingUpdated || radiusCreated || joUpdated)
             {
+                await InvalidateCachesAsync(evictJobOrders: true, evictSubscribers: true, ct);
                 await _auditWriter.WriteDirectAsync(
                     new AuditLogInsert(
                         EntityName: "JobOrder",
@@ -608,6 +645,7 @@ public sealed class JobOrderWorkflowService
                         ChangedFields: "BillingDetails,RadiusUser",
                         ChangesJson: JsonSerializer.Serialize(new
                         {
+                            JoUpdated = joUpdated,
                             BillingCreated = billingCreated,
                             BillingUpdated = billingUpdated,
                             RadiusCreated = radiusCreated
@@ -788,10 +826,56 @@ public sealed class JobOrderWorkflowService
             cancellationToken: ct));
     }
 
+    internal static bool IsValidNumericAccountNo(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        var trimmed = value.Trim();
+        if (trimmed.Length < 9)
+        {
+            return false;
+        }
+
+        foreach (var ch in trimmed)
+        {
+            if (ch is < '0' or > '9')
+            {
+                return false;
+            }
+        }
+
+        return long.TryParse(trimmed, NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n > 0;
+    }
+
     private static async Task<string> AllocateNextAccountNoAsync(SqlConnection conn, CancellationToken ct)
     {
+        const string acquireLockSql = """
+            DECLARE @rc INT;
+            EXEC @rc = sp_getapplock
+                @Resource = N'SwitchFiber:AllocateAccountNo',
+                @LockMode = N'Exclusive',
+                @LockOwner = N'Session',
+                @LockTimeout = 10000;
+            SELECT @rc;
+            """;
+
+        const string releaseLockSql = """
+            IF APPLOCK_MODE(N'public', N'SwitchFiber:AllocateAccountNo', N'Session') <> N'NoLock'
+            BEGIN
+                EXEC sp_releaseapplock
+                    @Resource = N'SwitchFiber:AllocateAccountNo',
+                    @LockOwner = N'Session';
+            END
+            """;
+
         const string sql = """
-            SELECT ISNULL(MAX(v), 202300000) + 1
+            SELECT CASE
+                WHEN MAX(v) IS NULL OR MAX(v) < 202300000 THEN 202300000
+                ELSE MAX(v)
+            END + 1
             FROM (
                 SELECT TRY_CAST(ACCOUNTNO AS BIGINT) AS v FROM dbo.BILLING_DETAILS
                 UNION ALL
@@ -799,11 +883,44 @@ public sealed class JobOrderWorkflowService
             ) t;
             """;
 
-        var nextAcct = await conn.ExecuteScalarAsync<long>(new CommandDefinition(
-            sql,
-            commandTimeout: 15,
-            cancellationToken: ct));
-        return nextAcct.ToString(CultureInfo.InvariantCulture);
+        var lockAcquired = false;
+        try
+        {
+            var lockResult = await conn.ExecuteScalarAsync<int>(new CommandDefinition(
+                acquireLockSql,
+                commandTimeout: 15,
+                cancellationToken: ct));
+
+            if (lockResult < 0)
+            {
+                throw new InvalidOperationException($"Failed to acquire AccountNo allocation lock (sp_getapplock returned {lockResult}).");
+            }
+
+            lockAcquired = true;
+
+            var nextAcct = await conn.ExecuteScalarAsync<long>(new CommandDefinition(
+                sql,
+                commandTimeout: 15,
+                cancellationToken: ct));
+            return nextAcct.ToString(CultureInfo.InvariantCulture);
+        }
+        finally
+        {
+            if (lockAcquired && conn.State == ConnectionState.Open)
+            {
+                try
+                {
+                    await conn.ExecuteAsync(new CommandDefinition(
+                        releaseLockSql,
+                        commandTimeout: 10,
+                        cancellationToken: CancellationToken.None));
+                }
+                catch
+                {
+                    // Best-effort release; session lock is cleared when connection resets/closes.
+                }
+            }
+        }
     }
 
     private static decimal ParseInstallationFee(string? raw)
@@ -1049,18 +1166,7 @@ public sealed class JobOrderWorkflowService
         return trimmed.Length <= maxLength ? trimmed : trimmed[..maxLength];
     }
 
-    private static DateTime GetManilaNow()
-    {
-        try
-        {
-            var tz = TimeZoneInfo.FindSystemTimeZoneById("Singapore Standard Time");
-            return TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, tz);
-        }
-        catch (TimeZoneNotFoundException)
-        {
-            return DateTime.UtcNow.AddHours(8);
-        }
-    }
+    private static DateTime GetManilaNow() => ManilaTime.Now();
 
     public sealed class PlanRow
     {

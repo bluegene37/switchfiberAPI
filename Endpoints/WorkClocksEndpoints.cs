@@ -8,6 +8,7 @@ using Microsoft.Data.SqlClient;
 using SwitchReadApi.Audit;
 using SwitchReadApi.Common;
 using SwitchReadApi.Data;
+using SwitchReadApi.Infrastructure;
 using SwitchReadApi.Models;
 
 namespace SwitchReadApi.Endpoints;
@@ -820,6 +821,8 @@ public static class WorkClocksEndpoints
             });
         }
 
+        var orderActor = await ResolveOrderModifiedByAsync(ctx, userMeta.Email ?? userId.ToString(CultureInfo.InvariantCulture), userCache, ct);
+
         await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
         WorkClockSessionDto? createdSession = null;
 
@@ -876,7 +879,7 @@ public static class WorkClocksEndpoints
             var newId = await conn.ExecuteScalarAsync<long>(
                 new CommandDefinition(insertSql, p, transaction: tx, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));
 
-            await SyncLegacyOrderTimingSummaryAsync(conn, tx, entityType!, entityId, db.CommandTimeoutSeconds, ct);
+            await SyncLegacyOrderTimingSummaryAsync(conn, tx, entityType!, entityId, orderActor, db.CommandTimeoutSeconds, ct);
 
             createdSession = await FetchSessionByIdAsync(conn, newId, tx, db.CommandTimeoutSeconds, ct);
             await tx.CommitAsync(ct);
@@ -1061,6 +1064,8 @@ public static class WorkClocksEndpoints
             return Results.ValidationProblem(errors);
         }
 
+        var headerActor = await ResolveOrderModifiedByAsync(ctx, null, userCache, ct);
+
         WorkClockSessionDto? before = null;
         WorkClockSessionDto? updated = null;
         var changed = false;
@@ -1157,7 +1162,7 @@ public static class WorkClocksEndpoints
                 await conn.ExecuteAsync(new CommandDefinition(
                     stopSql, sp, transaction: tx, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));
 
-                await SyncLegacyOrderTimingSummaryAsync(conn, tx, before.EntityType, before.EntityId, db.CommandTimeoutSeconds, ct);
+                await SyncLegacyOrderTimingSummaryAsync(conn, tx, before.EntityType, before.EntityId, headerActor ?? before.UserEmail ?? before.Username, db.CommandTimeoutSeconds, ct);
                 updated = await FetchSessionByIdAsync(conn, before.Id, tx, db.CommandTimeoutSeconds, ct);
                 changed = true;
                 await tx.CommitAsync(ct);
@@ -1299,6 +1304,8 @@ public static class WorkClocksEndpoints
             source = "MOBILE_TECH_APP";
         }
 
+        var orderActor = await ResolveOrderModifiedByAsync(ctx, userMeta.Email ?? request.UserId.ToString(CultureInfo.InvariantCulture), userCache, ct);
+
         var wasInserted = false;
         var wasUpdated = false;
         WorkClockSessionDto? before = null;
@@ -1369,7 +1376,7 @@ public static class WorkClocksEndpoints
                 var newId = await conn.ExecuteScalarAsync<long>(
                     new CommandDefinition(insertSql, ip, transaction: tx, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));
 
-                await SyncLegacyOrderTimingSummaryAsync(conn, tx, entityType!, request.EntityId, db.CommandTimeoutSeconds, ct);
+                await SyncLegacyOrderTimingSummaryAsync(conn, tx, entityType!, request.EntityId, orderActor, db.CommandTimeoutSeconds, ct);
                 resultSession = await FetchSessionByIdAsync(conn, newId, tx, db.CommandTimeoutSeconds, ct);
                 wasInserted = true;
                 await tx.CommitAsync(ct);
@@ -1523,7 +1530,7 @@ public static class WorkClocksEndpoints
                         await conn.ExecuteAsync(new CommandDefinition(
                             closeSql, up, transaction: tx, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));
 
-                        await SyncLegacyOrderTimingSummaryAsync(conn, tx, before.EntityType, before.EntityId, db.CommandTimeoutSeconds, ct);
+                        await SyncLegacyOrderTimingSummaryAsync(conn, tx, before.EntityType, before.EntityId, orderActor ?? before.UserEmail ?? before.Username, db.CommandTimeoutSeconds, ct);
                         resultSession = await FetchSessionByIdAsync(conn, before.Id, tx, db.CommandTimeoutSeconds, ct);
                         wasUpdated = true;
                         await tx.CommitAsync(ct);
@@ -1614,6 +1621,8 @@ public static class WorkClocksEndpoints
         await using var conn = db.CreateWriteConnection();
         await conn.OpenAsync(ct);
 
+        var headerActor = await ResolveOrderModifiedByAsync(ctx, null, userCache, ct);
+
         WorkClockSessionDto? before = null;
         WorkClockSessionDto? updated = null;
         var changed = false;
@@ -1697,7 +1706,7 @@ public static class WorkClocksEndpoints
                 await conn.ExecuteAsync(new CommandDefinition(
                     cancelSql, cp, transaction: tx, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));
 
-                await SyncLegacyOrderTimingSummaryAsync(conn, tx, before.EntityType, before.EntityId, db.CommandTimeoutSeconds, ct);
+                await SyncLegacyOrderTimingSummaryAsync(conn, tx, before.EntityType, before.EntityId, headerActor ?? before.UserEmail ?? before.Username, db.CommandTimeoutSeconds, ct);
                 updated = await FetchSessionByIdAsync(conn, before.Id, tx, db.CommandTimeoutSeconds, ct);
                 changed = true;
                 await tx.CommitAsync(ct);
@@ -1810,11 +1819,25 @@ public static class WorkClocksEndpoints
         return Results.Ok(updated);
     }
 
+    private static async Task<string?> ResolveOrderModifiedByAsync(
+        HttpContext ctx,
+        string? fallbackActor,
+        AuditUserCache userCache,
+        CancellationToken ct)
+    {
+        var actor = await AuditRequestContext.ResolveActorAsync(ctx, fallbackActor, userCache, ct);
+        var label = !string.IsNullOrWhiteSpace(actor.ActorEmail)
+            ? actor.ActorEmail.Trim()
+            : (!string.IsNullOrWhiteSpace(actor.ActorName) ? actor.ActorName.Trim() : null);
+        return string.IsNullOrWhiteSpace(label) ? null : label;
+    }
+
     private static async Task SyncLegacyOrderTimingSummaryAsync(
         SqlConnection conn,
         SqlTransaction tx,
         string entityType,
         int entityId,
+        string? actorDisplay,
         int commandTimeoutSeconds,
         CancellationToken ct)
     {
@@ -1842,6 +1865,9 @@ public static class WorkClocksEndpoints
             ? ConvertUtcToManila(DateTime.SpecifyKind(agg.LatestStopUtc.Value, DateTimeKind.Utc))
             : null;
 
+        var manilaNow = ManilaTime.Now();
+        var trimmedActor = string.IsNullOrWhiteSpace(actorDisplay) ? null : actorDisplay.Trim();
+
         if (string.Equals(entityType, "JOB_ORDER", StringComparison.Ordinal))
         {
             var totalSec = Math.Max(0L, agg.TotalCompletedSeconds);
@@ -1849,12 +1875,16 @@ public static class WorkClocksEndpoints
                 ? "0.0"
                 : $"{totalSec / 3600:D2}:{(totalSec % 3600) / 60:D2}:{totalSec % 60:D2}";
 
+            var joActor = trimmedActor is null ? null : (trimmedActor.Length <= 255 ? trimmedActor : trimmedActor[..255]);
+
             const string updateJoSql = """
                 UPDATE dbo.JobOrder
                 SET
                     StartTimeStamp = @StartManila,
                     EndTimeStamp = @EndManila,
-                    Duration = @DurationText
+                    Duration = @DurationText,
+                    ModifiedDate = @ManilaNow,
+                    ModifiedBy = COALESCE(NULLIF(@Actor, N''), ModifiedBy)
                 WHERE Id = @EntityId;
                 """;
 
@@ -1863,6 +1893,8 @@ public static class WorkClocksEndpoints
             p.Add("StartManila", startManila, DbType.DateTime);
             p.Add("EndManila", effectiveEndManila, DbType.DateTime);
             p.Add("DurationText", durationText, DbType.String, size: 100);
+            p.Add("ManilaNow", manilaNow, DbType.DateTime);
+            p.Add("Actor", joActor, DbType.String, size: 255);
 
             await conn.ExecuteAsync(new CommandDefinition(
                 updateJoSql, p, transaction: tx, commandTimeout: commandTimeoutSeconds, cancellationToken: ct));
@@ -1870,11 +1902,15 @@ public static class WorkClocksEndpoints
         else
         {
             // Never write to dbo.ServiceOrders.Duration because its legacy SQL column type is datetime.
+            var soActor = trimmedActor is null ? null : (trimmedActor.Length <= 100 ? trimmedActor : trimmedActor[..100]);
+
             const string updateSoSql = """
                 UPDATE dbo.ServiceOrders
                 SET
                     StartTimeStamp = @StartManila,
-                    StopTimeStamp = @EndManila
+                    StopTimeStamp = @EndManila,
+                    ModifiedDate = @ManilaNow,
+                    ModifiedBy = COALESCE(NULLIF(@Actor, N''), ModifiedBy)
                 WHERE id = @EntityId;
                 """;
 
@@ -1882,6 +1918,8 @@ public static class WorkClocksEndpoints
             p.Add("EntityId", entityId, DbType.Int32);
             p.Add("StartManila", startManila, DbType.DateTime);
             p.Add("EndManila", effectiveEndManila, DbType.DateTime);
+            p.Add("ManilaNow", manilaNow, DbType.DateTime);
+            p.Add("Actor", soActor, DbType.String, size: 100);
 
             await conn.ExecuteAsync(new CommandDefinition(
                 updateSoSql, p, transaction: tx, commandTimeout: commandTimeoutSeconds, cancellationToken: ct));
@@ -2259,27 +2297,8 @@ public static class WorkClocksEndpoints
         return true;
     }
 
-    private static DateTime ConvertUtcToManila(DateTime utcDateTime)
-    {
-        DateTime manila;
-        try
-        {
-            manila = TimeZoneInfo.ConvertTimeFromUtc(utcDateTime, TimeZoneInfo.FindSystemTimeZoneById("Asia/Manila"));
-        }
-        catch (TimeZoneNotFoundException)
-        {
-            try
-            {
-                manila = TimeZoneInfo.ConvertTimeFromUtc(utcDateTime, TimeZoneInfo.FindSystemTimeZoneById("SE Asia Standard Time"));
-            }
-            catch
-            {
-                manila = utcDateTime.AddHours(8);
-            }
-        }
-
-        return DateTime.SpecifyKind(manila, DateTimeKind.Unspecified);
-    }
+    private static DateTime ConvertUtcToManila(DateTime utcDateTime) =>
+        ManilaTime.ConvertUtcToManila(utcDateTime);
 
     private static bool MatchesIdentity(WorkClockSessionDto existing, string entityType, int entityId, int userId) =>
         string.Equals(existing.EntityType, entityType, StringComparison.OrdinalIgnoreCase) &&

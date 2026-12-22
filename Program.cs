@@ -364,6 +364,7 @@ app.MapAuthPasswordEndpoints();
 app.MapGpsEndpoints();
 app.MapServicesEndpoints();
 app.MapInventoryEndpoints();
+app.MapLcpNapLocationsEndpoints();
 
 app.Run();
 

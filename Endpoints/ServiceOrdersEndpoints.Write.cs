@@ -8,6 +8,7 @@ using Microsoft.Data.SqlClient;
 using SwitchReadApi.Audit;
 using SwitchReadApi.Common;
 using SwitchReadApi.Data;
+using SwitchReadApi.Infrastructure;
 using SwitchReadApi.Models;
 using SwitchReadApi.Services;
 
@@ -35,7 +36,6 @@ public static partial class ServiceOrdersEndpoints
 
     private static readonly ServiceOrderFieldSpec[] WritableFields =
     [
-        new("createdDate", "createddate", "createdDate", FieldKind.DateTime, Getter: static d => d.CreatedDate),
         new("accountNumber", "accountnumber", "accountNumber", FieldKind.String, 100, Getter: static d => d.AccountNumber),
         new("DateInstalled", "dateinstalled", "dateInstalled", FieldKind.DateTime, Getter: static d => d.DateInstalled),
         new("FullName", "fullname", "fullName", FieldKind.String, 255, Getter: static d => d.FullName),
@@ -612,12 +612,12 @@ public static partial class ServiceOrdersEndpoints
         var sqlParams = new DynamicParameters();
         sqlParams.Add("Id", id, DbType.Int32);
 
-        var hasModifiedDate = false;
         var hasSupportStatus = false;
         var hasVisitStatus = false;
         var hasConcern = false;
         var hasRepairCategory = false;
         var hasBarangay = false;
+        var hasExplicitModifiedBy = false;
         var hasExplicitActorField = false;
 
         string? supportStatusVal = null;
@@ -629,6 +629,11 @@ public static partial class ServiceOrdersEndpoints
 
         foreach (var spec in WritableFields)
         {
+            if (string.Equals(spec.NormalizedKey, "modifieddate", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
             if (!parsed!.ScalarValues.TryGetValue(spec.NormalizedKey, out var raw))
             {
                 continue;
@@ -644,10 +649,13 @@ public static partial class ServiceOrdersEndpoints
 
             switch (spec.NormalizedKey)
             {
-                case "modifieddate":
-                    hasModifiedDate = true;
-                    break;
                 case "modifiedby":
+                    if (!IsEmptyOrNullToken(raw))
+                    {
+                        hasExplicitModifiedBy = true;
+                        hasExplicitActorField = true;
+                    }
+                    break;
                 case "useremail":
                     if (!IsEmptyOrNullToken(raw))
                     {
@@ -739,10 +747,22 @@ public static partial class ServiceOrdersEndpoints
             return Results.Ok(existing);
         }
 
-        if (!hasModifiedDate)
+        assignments.Add("ModifiedDate = @p_modifieddate");
+        sqlParams.Add("p_modifieddate", ManilaTime.Now(), DbType.DateTime);
+
+        if (!hasExplicitModifiedBy)
         {
-            assignments.Add("ModifiedDate = @p_modifieddate");
-            sqlParams.Add("p_modifieddate", GetManilaNow(), DbType.DateTime);
+            var resolvedActor = await AuditRequestContext.ResolveActorAsync(ctx, fallbackActor: null, userCache, ct);
+            var actorLabel = !string.IsNullOrWhiteSpace(resolvedActor.ActorEmail)
+                ? resolvedActor.ActorEmail.Trim()
+                : (!string.IsNullOrWhiteSpace(resolvedActor.ActorName) ? resolvedActor.ActorName.Trim() : null);
+            if (!string.IsNullOrWhiteSpace(actorLabel))
+            {
+                var truncatedActor = actorLabel.Length <= 100 ? actorLabel : actorLabel[..100];
+                assignments.RemoveAll(a => a.StartsWith("ModifiedBy =", StringComparison.OrdinalIgnoreCase));
+                assignments.Add("ModifiedBy = @p_modifiedby_actor");
+                sqlParams.Add("p_modifiedby_actor", truncatedActor, DbType.String, size: 100);
+            }
         }
 
         await ResolveAndAddDerivedCodesAsync(
@@ -1342,6 +1362,7 @@ public static partial class ServiceOrdersEndpoints
             }
         }
 
+        dict["createdDate"] = dto.CreatedDate;
         dict["ClientSignature"] = dto.ClientSignature;
         dict["Image1"] = dto.Image1;
         dict["Image2"] = dto.Image2;
@@ -1461,11 +1482,11 @@ public static partial class ServiceOrdersEndpoints
 
         if (dt.Kind == DateTimeKind.Utc)
         {
-            dt = ConvertUtcToManila(dt);
+            dt = ManilaTime.ConvertUtcToManila(dt);
         }
         else if (dt.Kind == DateTimeKind.Local)
         {
-            dt = ConvertUtcToManila(dt.ToUniversalTime());
+            dt = ManilaTime.ConvertUtcToManila(dt.ToUniversalTime());
         }
 
         dt = DateTime.SpecifyKind(dt, DateTimeKind.Unspecified);
@@ -1479,26 +1500,7 @@ public static partial class ServiceOrdersEndpoints
         return true;
     }
 
-    private static DateTime GetManilaNow() => ConvertUtcToManila(DateTime.UtcNow);
-
-    private static DateTime ConvertUtcToManila(DateTime utcDateTime)
-    {
-        try
-        {
-            return TimeZoneInfo.ConvertTimeFromUtc(utcDateTime, TimeZoneInfo.FindSystemTimeZoneById("Asia/Manila"));
-        }
-        catch (TimeZoneNotFoundException)
-        {
-            try
-            {
-                return TimeZoneInfo.ConvertTimeFromUtc(utcDateTime, TimeZoneInfo.FindSystemTimeZoneById("SE Asia Standard Time"));
-            }
-            catch
-            {
-                return utcDateTime.AddHours(8);
-            }
-        }
-    }
+    private static DateTime GetManilaNow() => ManilaTime.Now();
 
     private static string NormalizeKey(string key) =>
         key.Trim().Replace("_", string.Empty, StringComparison.Ordinal).ToLowerInvariant();

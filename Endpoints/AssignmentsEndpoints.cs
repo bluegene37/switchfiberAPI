@@ -7,6 +7,7 @@ using Microsoft.Data.SqlClient;
 using SwitchReadApi.Audit;
 using SwitchReadApi.Common;
 using SwitchReadApi.Data;
+using SwitchReadApi.Infrastructure;
 using SwitchReadApi.Models;
 
 namespace SwitchReadApi.Endpoints;
@@ -836,6 +837,7 @@ public static class AssignmentsEndpoints
                     cancellationToken: ct));
             }
 
+            var manilaNow = ManilaTime.Now();
             if (entityType == "JOB_ORDER")
             {
                 const string updateJoSql = """
@@ -844,7 +846,7 @@ public static class AssignmentsEndpoints
                         AssignedEmail = @AssignedEmail,
                         AssignedTeamId = @AssignedTeamId,
                         ModifiedBy = @ModifiedBy,
-                        ModifiedDate = SYSUTCDATETIME()
+                        ModifiedDate = @ManilaNow
                     WHERE Id = @EntityId;
                     """;
                 var up = new DynamicParameters();
@@ -852,6 +854,7 @@ public static class AssignmentsEndpoints
                 up.Add("AssignedEmail", newAssignedEmail, DbType.String, size: 100);
                 up.Add("AssignedTeamId", newAssignedTeamId, DbType.Int32);
                 up.Add("ModifiedBy", actorDisplay, DbType.String, size: 100);
+                up.Add("ManilaNow", manilaNow, DbType.DateTime);
                 await conn.ExecuteAsync(new CommandDefinition(
                     updateJoSql, up, transaction: tx, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));
             }
@@ -863,9 +866,9 @@ public static class AssignmentsEndpoints
                         AssignedEmail = @AssignedEmail,
                         AssignedTeamId = @AssignedTeamId,
                         assignedBy = @AssignedBy,
-                        assignedDate = CASE WHEN @AssignedEmail IS NULL AND @AssignedTeamId IS NULL THEN NULL ELSE SYSUTCDATETIME() END,
+                        assignedDate = CASE WHEN @AssignedEmail IS NULL AND @AssignedTeamId IS NULL THEN NULL ELSE @ManilaNow END,
                         ModifiedBy = @ModifiedBy,
-                        ModifiedDate = SYSUTCDATETIME()
+                        ModifiedDate = @ManilaNow
                     WHERE id = @EntityId;
                     """;
                 var up = new DynamicParameters();
@@ -874,6 +877,7 @@ public static class AssignmentsEndpoints
                 up.Add("AssignedTeamId", newAssignedTeamId, DbType.Int32);
                 up.Add("AssignedBy", actorDisplay, DbType.String, size: 100);
                 up.Add("ModifiedBy", actorDisplay, DbType.String, size: 100);
+                up.Add("ManilaNow", manilaNow, DbType.DateTime);
                 await conn.ExecuteAsync(new CommandDefinition(
                     updateSoSql, up, transaction: tx, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct));
             }

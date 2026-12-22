@@ -161,8 +161,9 @@ public static partial class JobOrdersEndpoints
             [FromQuery] string? city,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
+            [FromQuery] string? dateField,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, snapshotCache, accountNo, applicationId, status, onsiteStatus, assignedEmail, assignedTeamId, assignedUserId, barangay, city, fromDate, toDate, createdBy: null, forcePaged: defaultPaged, ct));
+            QueryJobOrdersAsync(ctx, db, snapshotCache, accountNo, applicationId, status, onsiteStatus, assignedEmail, assignedTeamId, assignedUserId, barangay, city, fromDate, toDate, dateField, createdBy: null, forcePaged: defaultPaged, ct));
 
         if (defaultPaged)
         {
@@ -184,8 +185,9 @@ public static partial class JobOrdersEndpoints
             [FromQuery] string? city,
             [FromQuery] DateTime? fromDate,
             [FromQuery] DateTime? toDate,
+            [FromQuery] string? dateField,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, snapshotCache, accountNo, applicationId, status, onsiteStatus, assignedEmail, assignedTeamId, assignedUserId, barangay, city, fromDate, toDate, createdBy: null, forcePaged: true, ct))
+            QueryJobOrdersAsync(ctx, db, snapshotCache, accountNo, applicationId, status, onsiteStatus, assignedEmail, assignedTeamId, assignedUserId, barangay, city, fromDate, toDate, dateField, createdBy: null, forcePaged: true, ct))
             .CacheOutput(pagedPolicy);
 
         if (defaultPaged)
@@ -194,6 +196,7 @@ public static partial class JobOrdersEndpoints
                 SqlConnectionFactory db,
                 [FromQuery] DateTime? fromDate,
                 [FromQuery] DateTime? toDate,
+                [FromQuery] string? dateField,
                 [FromQuery] string? city,
                 [FromQuery] string? barangay,
                 CancellationToken ct) =>
@@ -201,7 +204,7 @@ public static partial class JobOrdersEndpoints
                 var filter = new SqlFilterBuilder();
                 filter.AddEquals("City", "City", city);
                 filter.AddEquals("Barangay", "Barangay", barangay);
-                filter.AddDateRange("createdDate", fromDate, toDate);
+                filter.AddDateRange(ResolveDateFilterColumn(dateField), fromDate, toDate);
                 var whereSql = filter.BuildWhere();
 
                 await using var conn = db.CreateConnection();
@@ -256,7 +259,7 @@ public static partial class JobOrdersEndpoints
             SqlConnectionFactory db,
             WatermarkSnapshotCache snapshotCache,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, snapshotCache, null, null, status, null, null, null, null, null, null, null, null, null, forcePaged: defaultPaged, ct))
+            QueryJobOrdersAsync(ctx, db, snapshotCache, null, null, status, null, null, null, null, null, null, null, null, null, null, forcePaged: defaultPaged, ct))
             .CacheOutput(listPolicy);
 
         group.MapGet("/status-assigned", (
@@ -266,7 +269,7 @@ public static partial class JobOrdersEndpoints
             [FromQuery] string? status,
             [FromQuery] string? assignedEmail,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, snapshotCache, null, null, status, null, assignedEmail, null, null, null, null, null, null, null, forcePaged: defaultPaged, ct))
+            QueryJobOrdersAsync(ctx, db, snapshotCache, null, null, status, null, assignedEmail, null, null, null, null, null, null, null, null, forcePaged: defaultPaged, ct))
             .CacheOutput(listPolicy);
 
         group.MapGet("/status-date", (
@@ -277,7 +280,7 @@ public static partial class JobOrdersEndpoints
             [FromQuery] DateTime? dateFrom,
             [FromQuery] DateTime? dateTo,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, snapshotCache, null, null, status, null, null, null, null, null, null, dateFrom, dateTo, null, forcePaged: defaultPaged, ct))
+            QueryJobOrdersAsync(ctx, db, snapshotCache, null, null, status, null, null, null, null, null, null, dateFrom, dateTo, null, null, forcePaged: defaultPaged, ct))
             .CacheOutput(listPolicy);
 
         group.MapGet("/applicationid/{applicationId}", (
@@ -287,7 +290,7 @@ public static partial class JobOrdersEndpoints
             SqlConnectionFactory db,
             WatermarkSnapshotCache snapshotCache,
             CancellationToken ct) =>
-            QueryJobOrdersAsync(ctx, db, snapshotCache, null, applicationId, null, null, null, null, null, null, null, null, null, createdBy, forcePaged: defaultPaged, ct))
+            QueryJobOrdersAsync(ctx, db, snapshotCache, null, applicationId, null, null, null, null, null, null, null, null, null, null, createdBy, forcePaged: defaultPaged, ct))
             .CacheOutput(listPolicy);
 
         group.MapGet("/{id:int}", async (int id, SqlConnectionFactory db, CancellationToken ct) =>
@@ -308,6 +311,16 @@ public static partial class JobOrdersEndpoints
         }
     }
 
+    internal static string ResolveDateFilterColumn(string? dateField)
+    {
+        return (dateField ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "modifieddate" => "COALESCE(ModifiedDate, DateInstalled, createdDate)",
+            "dateinstalled" => "COALESCE(DateInstalled, installationdate, createdDate)",
+            _ => "createdDate"
+        };
+    }
+
     private static Task<IResult> QueryJobOrdersAsync(
         HttpContext ctx,
         SqlConnectionFactory db,
@@ -323,6 +336,7 @@ public static partial class JobOrdersEndpoints
         string? city,
         DateTime? fromDate,
         DateTime? toDate,
+        string? dateField,
         int? createdBy,
         bool forcePaged,
         CancellationToken ct)
@@ -338,8 +352,9 @@ public static partial class JobOrdersEndpoints
         filter.AddEquals("Barangay", "Barangay", barangay);
         filter.AddEquals("City", "City", city);
         AssignmentsEndpoints.AddWorkAssignmentFilter(filter, "JOB_ORDER", TableName, "Id", assignedTeamId, assignedUserId);
+        var dateColumn = ResolveDateFilterColumn(dateField);
         var hasSearchId = filter.AddDateRangeAndSearchWithId(
-            "createdDate",
+            dateColumn,
             fromDate,
             toDate,
             paging.Search,
