@@ -189,4 +189,30 @@ public sealed class FeedbackEnhancementsTests
             originLat, originLng, limit: 50, maxDistanceMeters: null, locations, usedPorts);
         Assert.Equal(4, maxClamped.Items.Count);
     }
+
+    [Fact]
+    public void LcpNapLocations_FindNearestLocations_ExcludesLcpOnlyEntriesByDefault()
+    {
+        const double originLat = 14.474637;
+        const double originLng = 121.195953;
+
+        var locations = new List<LcpNapLocationsEndpoints.LcpNapLocationRow>
+        {
+            new() { Id = 10, Lcp = "LCP 031", Nap = null, LcpNap = "LCP 031 NONE", PortTotal = 8, Coordinates = "14.474890, 121.195800" },
+            new() { Id = 11, Lcp = "LCP 032", Nap = "NONE", LcpNap = "LCP 032 NONE", PortTotal = 8, Coordinates = "14.474700, 121.195900" },
+            new() { Id = 1, Lcp = "LCP 031", Nap = "NAP 001", LcpNap = "LCP 031 NAP 001", PortTotal = 8, Coordinates = "14.474414, 121.196214" }
+        };
+
+        var defaultRes = LcpNapLocationsEndpoints.FindNearestLocations(
+            originLat, originLng, limit: 3, maxDistanceMeters: null, locations, []);
+        Assert.Single(defaultRes.Items);
+        Assert.Equal(1, defaultRes.Items[0].Id);
+
+        var includeRes = LcpNapLocationsEndpoints.FindNearestLocations(
+            originLat, originLng, limit: 3, maxDistanceMeters: null, locations, [], includeLcpOnly: true);
+        Assert.Equal(3, includeRes.Items.Count);
+        Assert.Equal(11, includeRes.Items[0].Id);
+        Assert.Equal(10, includeRes.Items[1].Id);
+        Assert.Equal(1, includeRes.Items[2].Id);
+    }
 }

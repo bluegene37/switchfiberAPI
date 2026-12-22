@@ -22,6 +22,7 @@ public static class LcpNapLocationsEndpoints
             [FromQuery] double? lng,
             [FromQuery] int? limit,
             [FromQuery] int? maxDistanceMeters,
+            [FromQuery] bool? includeLcpOnly,
             SqlConnectionFactory db,
             CancellationToken ct) =>
         {
@@ -76,7 +77,7 @@ public static class LcpNapLocationsEndpoints
             var locations = (await multi.ReadAsync<LcpNapLocationRow>()).AsList();
             var usedPortRows = (await multi.ReadAsync<UsedPortRow>()).AsList();
 
-            var response = FindNearestLocations(lat.Value, lng.Value, limit, maxDistanceMeters, locations, usedPortRows);
+            var response = FindNearestLocations(lat.Value, lng.Value, limit, maxDistanceMeters, locations, usedPortRows, includeLcpOnly ?? false);
             return Results.Ok(response);
         })
         .CacheOutput("SingleItem")
@@ -129,13 +130,33 @@ public static class LcpNapLocationsEndpoints
     internal static double CalculateDistanceMeters(double lat1, double lng1, double lat2, double lng2) =>
         GpsGeometryHelper.ComputeHaversineMeters(lat1, lng1, lat2, lng2);
 
+    internal static bool IsConnectableNap(string? nap, string? lcpNap)
+    {
+        var trimmedNap = nap?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(trimmedNap) ||
+            trimmedNap.Equals("NONE", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var trimmedLcpNap = lcpNap?.Trim() ?? string.Empty;
+        if (trimmedLcpNap.Equals("NONE", StringComparison.OrdinalIgnoreCase) ||
+            trimmedLcpNap.EndsWith(" NONE", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
     internal static NearestLcpNapLocationsResponse FindNearestLocations(
         double lat,
         double lng,
         int? limit,
         int? maxDistanceMeters,
         IReadOnlyList<LcpNapLocationRow> locations,
-        IReadOnlyList<UsedPortRow> usedPortRows)
+        IReadOnlyList<UsedPortRow> usedPortRows,
+        bool includeLcpOnly = false)
     {
         var effectiveLimit = Math.Clamp(limit ?? DefaultLimit, MinLimit, MaxLimit);
         var hasMaxDistance = maxDistanceMeters.HasValue && maxDistanceMeters.Value > 0;
@@ -143,6 +164,11 @@ public static class LcpNapLocationsEndpoints
         var indexedCandidates = new List<(LcpNapLocationRow Row, double Lat, double Lng, double DistanceMeters)>(locations.Count);
         foreach (var row in locations)
         {
+            if (!includeLcpOnly && !IsConnectableNap(row.Nap, row.LcpNap))
+            {
+                continue;
+            }
+
             if (!TryParseCoordinates(row.Coordinates, out var rowLat, out var rowLng))
             {
                 continue;
