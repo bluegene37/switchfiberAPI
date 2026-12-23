@@ -213,6 +213,35 @@ public sealed class SmsReusableApiTests
     }
 
     [Fact]
+    public void PreCacheApiKeyHelpers_GateSmsRoutesAndSkipWebhooksAndOptions()
+    {
+        static DefaultHttpContext MakeCtx(string method, string path, string? smsKey = null, string? auth = null)
+        {
+            var ctx = new DefaultHttpContext();
+            ctx.Request.Method = method;
+            ctx.Request.Path = path;
+            if (smsKey is not null) ctx.Request.Headers["X-Sms-Api-Key"] = smsKey;
+            if (auth is not null) ctx.Request.Headers["Authorization"] = auth;
+            return ctx;
+        }
+
+        Assert.True(SmsEndpoints.RequiresPreCacheApiKeyCheck(MakeCtx("GET", "/api/v2/sms/templates").Request));
+        Assert.True(SmsEndpoints.RequiresPreCacheApiKeyCheck(MakeCtx("POST", "/api/v2/sms/send").Request));
+        Assert.False(SmsEndpoints.RequiresPreCacheApiKeyCheck(MakeCtx("OPTIONS", "/api/v2/sms/templates").Request));
+        Assert.False(SmsEndpoints.RequiresPreCacheApiKeyCheck(MakeCtx("POST", "/api/v2/sms/webhooks/m360").Request));
+        Assert.False(SmsEndpoints.RequiresPreCacheApiKeyCheck(MakeCtx("GET", "/api/v2/health").Request));
+
+        var blankOpts = new SmsOptions { InternalApiKey = string.Empty };
+        Assert.True(SmsEndpoints.IsValidApiKeyIfConfigured(MakeCtx("GET", "/api/v2/sms/templates").Request.Headers, blankOpts));
+
+        var keyOpts = new SmsOptions { InternalApiKey = "unit-test-sms-key" };
+        Assert.True(SmsEndpoints.IsValidApiKeyIfConfigured(MakeCtx("GET", "/api/v2/sms/templates", smsKey: "unit-test-sms-key").Request.Headers, keyOpts));
+        Assert.True(SmsEndpoints.IsValidApiKeyIfConfigured(MakeCtx("GET", "/api/v2/sms/templates", auth: "Bearer unit-test-sms-key").Request.Headers, keyOpts));
+        Assert.False(SmsEndpoints.IsValidApiKeyIfConfigured(MakeCtx("GET", "/api/v2/sms/templates").Request.Headers, keyOpts));
+        Assert.False(SmsEndpoints.IsValidApiKeyIfConfigured(MakeCtx("GET", "/api/v2/sms/templates", smsKey: "wrong-key").Request.Headers, keyOpts));
+    }
+
+    [Fact]
     public async Task ValidateSmsAccessAsync_EnforcesApiKeyAndAdminPortalRules()
     {
         var db = CreateDummySqlFactory();

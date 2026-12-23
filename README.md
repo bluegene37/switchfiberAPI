@@ -41,6 +41,7 @@ Every `/api/v2/*` list/filter endpoint returns a paged envelope by default (`pag
 | **AuditLogs** | `GET /api/v2/AuditLogs`, `/summary`, `/entities`, `/health`, `/timeline/{recordKey}`, `/{entity}/{recordId}` | — | `entity`, `entities`, `recordId`, `recordKey`, `action`, `actorEmail`, `source`, `field`, `fromDate`, `toDate`, `groupBy` (`entity`, `action`, `actorEmail`, `source`), `includeItems`, `includeOrigin`, `search` |
 | **Teams** | `GET /api/v2/Teams`, `/types`, `/{idOrCode}`, `POST /api/v2/Teams`, `PUT`/`PATCH /api/v2/Teams/{idOrCode}`, `PUT`/`POST /api/v2/Teams/{idOrCode}/members`, `DELETE /api/v2/Teams/{idOrCode}/members/{userId}` | — | `teamType`, `teamTypes`, `isActive`, `includeMembers`, `leaderUserId`, `memberUserId`, `groupBy` (`teamType`, `isActive`, `color`), `includeItems`, `groupSortDir`, `search` |
 | **Assignments** | `GET /api/v2/Assignments/options`, `/my-work`, `/workload`, `GET`/`PUT /api/v2/JobOrders/{id}/assignments`, `GET`/`PUT /api/v2/ServiceOrders/{id}/assignments` | — | `userId`, `email`, `teamId`, `entityType`, `onlyOpen`, `teamType`, `includeInactive`, `search` |
+| **SMS v2** | `POST /api/v2/sms/send`, `GET /api/v2/sms/status`, `/balance`, `/templates`, `/logs` ([Docs/ITEXMO_SMS_API_INTEGRATION.md](Docs/ITEXMO_SMS_API_INTEGRATION.md)) | — | `scope`, `includeInactive`, `entityType`, `entityId`, `accountNumber`, `recipientNumber`, `status`, `provider`, `fromDate`, `toDate`, `search` |
 
 Common query parameters on list endpoints:
 - `page` or `pageNumber` (min `1`), `pageSize` (`1`–`500`, default `50`)

@@ -1257,6 +1257,32 @@ public static partial class SmsEndpoints
         return new ResolvedAuditActor(null, actorEmail, actorName);
     }
 
+    internal static bool RequiresPreCacheApiKeyCheck(HttpRequest request)
+    {
+        if (HttpMethods.IsOptions(request.Method))
+        {
+            return false;
+        }
+
+        if (!request.Path.StartsWithSegments("/api/v2/sms", StringComparison.OrdinalIgnoreCase, out var remaining))
+        {
+            return false;
+        }
+
+        return !remaining.StartsWithSegments("/webhooks", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsValidApiKeyIfConfigured(IHeaderDictionary headers, SmsOptions options)
+    {
+        if (string.IsNullOrWhiteSpace(options.InternalApiKey))
+        {
+            return true;
+        }
+
+        return TryExtractSmsApiKey(headers, out var suppliedKey) &&
+               FixedTimeStringEquals(suppliedKey, options.InternalApiKey.Trim());
+    }
+
     internal static async Task<SmsAccessCheck> ValidateSmsAccessAsync(
         HttpContext ctx,
         SqlConnectionFactory db,
@@ -1270,8 +1296,7 @@ public static partial class SmsEndpoints
 
         if (hasConfiguredApiKey)
         {
-            if (!TryExtractSmsApiKey(ctx.Request.Headers, out var suppliedKey) ||
-                !FixedTimeStringEquals(suppliedKey, options.InternalApiKey.Trim()))
+            if (!IsValidApiKeyIfConfigured(ctx.Request.Headers, options))
             {
                 return new SmsAccessCheck(
                     Allowed: false,

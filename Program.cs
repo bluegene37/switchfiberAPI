@@ -272,6 +272,20 @@ app.Use(async (context, next) =>
         }
     }
 
+    if (SmsEndpoints.RequiresPreCacheApiKeyCheck(context.Request))
+    {
+        var smsService = context.RequestServices.GetRequiredService<SmsService>();
+        if (!SmsEndpoints.IsValidApiKeyIfConfigured(context.Request.Headers, smsService.Options))
+        {
+            await Results.Problem(
+                statusCode: StatusCodes.Status401Unauthorized,
+                title: "Unauthorized SMS gateway request",
+                detail: "Missing or invalid SMS API key. Provide X-Sms-Api-Key or Authorization: Bearer <key>.")
+                .ExecuteAsync(context);
+            return;
+        }
+    }
+
     await next();
 });
 app.UseOutputCache();
