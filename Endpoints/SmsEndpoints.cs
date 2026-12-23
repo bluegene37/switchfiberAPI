@@ -20,7 +20,7 @@ namespace SwitchReadApi.Endpoints;
 public static partial class SmsEndpoints
 {
     public const string SmsTemplatesCacheTag = "sms-templates";
-    private const int MaxRecipientsPerRequest = 5;
+    private const int MaxRecipientsPerRequest = 10;
 
     private static readonly HashSet<string> AllowedScopes =
         new(StringComparer.OrdinalIgnoreCase) { "SERVICE_ORDER", "SUBSCRIBER", "GENERAL" };
@@ -677,13 +677,19 @@ public static partial class SmsEndpoints
             }
 
             var rawMessage = (request.Message ?? string.Empty).Trim();
-            if (string.IsNullOrEmpty(rawMessage))
+            var templateCode = SmsTextHelper.Truncate(request.TemplateCode, 64);
+
+            if (!SmsTextHelper.TryExtractTemplateParameters(request.Parameters, out var normalizedParams, out var paramErrors))
             {
-                errors["message"] = ["SMS message text is required."];
+                foreach (var (k, v) in paramErrors)
+                {
+                    errors[k] = v;
+                }
             }
-            else if (rawMessage.Length > maxMessageLength)
+
+            if (string.IsNullOrEmpty(rawMessage) && string.IsNullOrEmpty(templateCode))
             {
-                errors["message"] = [$"SMS message must not exceed {maxMessageLength} characters."];
+                errors["message"] = ["Either 'message' or 'templateCode' is required."];
             }
 
             var candidateNumbers = new List<string>();
@@ -739,11 +745,6 @@ public static partial class SmsEndpoints
                 return Results.ValidationProblem(errors);
             }
 
-            var finalMessage = smsService.BuildFinalMessage(rawMessage);
-            var segments = SmsTextHelper.AnalyzeSegments(finalMessage);
-            var provider = smsService.ResolveProviderName();
-            var isDryRun = smsService.IsEffectiveDryRun(provider);
-
             var recipientTargets = new List<(string Original09, string Effective09)>(normalizedRecipients.Count);
             foreach (var norm in normalizedRecipients)
             {
@@ -761,17 +762,128 @@ public static partial class SmsEndpoints
             var entityId = SmsTextHelper.Truncate(request.EntityId, 64);
             var accountNumber = SmsTextHelper.Truncate(request.AccountNumber, 64);
             var recipientName = SmsTextHelper.Truncate(request.RecipientName, 200);
-            var templateCode = SmsTextHelper.Truncate(request.TemplateCode, 64);
             var actor = access.Actor;
             var sentByEmail = AuditWriter.Truncate(actor.ActorEmail ?? actor.ActorName, 150);
             var sentByName = AuditWriter.Truncate(actor.ActorName, 150);
-            var source = AuditRequestContext.ResolveSource(ctx);
+            var source = access.AuthenticatedViaApiKey &&
+                         !IsAdminPortalRequest(ctx) &&
+                         string.IsNullOrWhiteSpace(HeaderVal(ctx.Request.Headers, "X-App-Source"))
+                ? "EXTERNAL_API"
+                : AuditRequestContext.ResolveSource(ctx);
             var clientIp = AuditRequestContext.ResolveClientIp(ctx);
 
             try
             {
                 await using var conn = db.CreateWriteConnection();
                 await conn.OpenAsync(ct);
+
+                if (string.IsNullOrEmpty(rawMessage) || normalizedParams.Count > 0)
+                {
+                    var effectiveParams = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["hotline"] = SmsTextHelper.DefaultHotline
+                    };
+
+                    if (!string.IsNullOrWhiteSpace(recipientName))
+                    {
+                        effectiveParams["fullName"] = recipientName;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(accountNumber))
+                    {
+                        effectiveParams["accountNumber"] = accountNumber;
+                    }
+
+                    if (entityType == "SERVICE_ORDER" && !string.IsNullOrWhiteSpace(entityId))
+                    {
+                        effectiveParams["serviceOrderId"] = entityId;
+                    }
+
+                    foreach (var (k, v) in normalizedParams)
+                    {
+                        effectiveParams[k] = v;
+                    }
+
+                    if (string.IsNullOrEmpty(rawMessage) && !string.IsNullOrEmpty(templateCode))
+                    {
+                        var tpl = await conn.QuerySingleOrDefaultAsync<TemplateLookupRow>(new CommandDefinition(
+                            "SELECT TOP 1 Code, BodyTemplate, IsActive FROM dbo.SmsTemplates WHERE Code = @Code;",
+                            new { Code = templateCode.ToUpperInvariant() },
+                            commandTimeout: db.CommandTimeoutSeconds,
+                            cancellationToken: ct));
+
+                        if (tpl is null)
+                        {
+                            return Results.ValidationProblem(new Dictionary<string, string[]>
+                            {
+                                ["templateCode"] = [$"SMS template '{templateCode}' was not found."]
+                            });
+                        }
+
+                        if (!tpl.IsActive)
+                        {
+                            return Results.ValidationProblem(new Dictionary<string, string[]>
+                            {
+                                ["templateCode"] = [$"SMS template '{tpl.Code}' is inactive."]
+                            });
+                        }
+
+                        var render = SmsTextHelper.RenderTemplate(tpl.BodyTemplate, effectiveParams, collapseInlineSpaces: true);
+                        if (render.MissingPlaceholders.Count > 0)
+                        {
+                            return Results.ValidationProblem(new Dictionary<string, string[]>
+                            {
+                                ["parameters"] = [$"Missing required template parameter(s) for '{tpl.Code}': {string.Join(", ", render.MissingPlaceholders)}."]
+                            });
+                        }
+
+                        rawMessage = render.RenderedText;
+                        templateCode = tpl.Code;
+                    }
+                    else if (!string.IsNullOrEmpty(rawMessage) && normalizedParams.Count > 0)
+                    {
+                        var render = SmsTextHelper.RenderTemplate(rawMessage, effectiveParams, collapseInlineSpaces: false);
+                        if (render.MissingPlaceholders.Count > 0)
+                        {
+                            return Results.ValidationProblem(new Dictionary<string, string[]>
+                            {
+                                ["parameters"] = [$"Missing required message parameter(s): {string.Join(", ", render.MissingPlaceholders)}."]
+                            });
+                        }
+
+                        rawMessage = render.RenderedText;
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(rawMessage))
+                {
+                    return Results.ValidationProblem(new Dictionary<string, string[]>
+                    {
+                        ["message"] = ["Rendered SMS message text cannot be empty."]
+                    });
+                }
+
+                if (rawMessage.Length > maxMessageLength)
+                {
+                    return Results.ValidationProblem(new Dictionary<string, string[]>
+                    {
+                        ["message"] = [$"SMS message must not exceed {maxMessageLength} characters (got {rawMessage.Length})."]
+                    });
+                }
+
+                var finalMessage = smsService.BuildFinalMessage(rawMessage);
+                if (finalMessage.Length > 1600)
+                {
+                    return Results.ValidationProblem(new Dictionary<string, string[]>
+                    {
+                        ["message"] = ["Final SMS message (including server prefix) exceeds 1600 characters."]
+                    });
+                }
+
+                var segments = SmsTextHelper.AnalyzeSegments(finalMessage);
+                var provider = smsService.ResolveProviderName();
+                var requestDryRun = request.DryRun == true;
+                var isDryRun = smsService.IsEffectiveDryRun(provider) || requestDryRun;
 
                 // Guardrails apply to live carrier traffic (dry-run remains unrestricted for staging verification)
                 if (!isDryRun && options.Enabled)
@@ -862,7 +974,7 @@ public static partial class SmsEndpoints
                 var results = new List<SendSmsRecipientResult>(recipientTargets.Count);
                 foreach (var (original09, effective09) in recipientTargets)
                 {
-                    var sendRes = await smsService.SendSingleAsync(effective09, finalMessage, ct);
+                    var sendRes = await smsService.SendSingleAsync(effective09, finalMessage, ct, forceDryRun: requestDryRun);
                     var warning = sendRes.Warning;
                     if (!string.Equals(original09, effective09, StringComparison.Ordinal))
                     {
@@ -958,14 +1070,19 @@ public static partial class SmsEndpoints
                     DryRun: isDryRun,
                     Provider: provider,
                     SenderName: senderUsed,
-                    Results: results));
+                    Results: results,
+                    RenderedMessage: finalMessage,
+                    Encoding: segments.Encoding,
+                    CharacterCount: segments.CharacterCount,
+                    SegmentCount: Math.Max(1, segments.SegmentCount)));
             }
             catch (SqlException ex) when (ex.Number == 208)
             {
                 return SchemaNotReadyProblem();
             }
         })
-        .WithSummary("Send an SMS message to one or more recipients and persist audit logs (v2)")
+        .WithSummary("Send an SMS message (plain text, parameterized {{placeholders}}, or stored templateCode) and persist audit logs (v2)")
+        .WithDescription("Supports Admin Portal users (X-Actor-Email / X-Actor-Id) and reusable service-to-service API key auth (X-Sms-Api-Key or Authorization: Bearer <key>). Optional fields: parameters for {{placeholder}} rendering, templateCode for stored templates in dbo.SmsTemplates, and dryRun=true to test safely without calling the carrier. Up to 10 recipients per request.")
         .Produces<SendSmsResponse>(StatusCodes.Status200OK)
         .ProducesValidationProblem()
         .ProducesProblem(StatusCodes.Status401Unauthorized)
@@ -1069,9 +1186,78 @@ public static partial class SmsEndpoints
         .Produces(StatusCodes.Status200OK);
     }
 
-    private sealed record SmsAccessCheck(bool Allowed, ResolvedAuditActor Actor, IResult? FailureResult);
+    internal sealed record SmsAccessCheck(bool Allowed, ResolvedAuditActor Actor, IResult? FailureResult, bool AuthenticatedViaApiKey = false);
 
-    private static async Task<SmsAccessCheck> ValidateSmsAccessAsync(
+    internal static bool TryExtractSmsApiKey(IHeaderDictionary headers, out string apiKey)
+    {
+        if (headers.TryGetValue("X-Sms-Api-Key", out var keyVal))
+        {
+            var trimmed = keyVal.ToString().Trim();
+            if (!string.IsNullOrEmpty(trimmed))
+            {
+                apiKey = trimmed;
+                return true;
+            }
+        }
+
+        if (headers.TryGetValue("Authorization", out var authVal))
+        {
+            var authStr = authVal.ToString().Trim();
+            if (authStr.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+            {
+                var token = authStr["Bearer ".Length..].Trim();
+                if (!string.IsNullOrEmpty(token))
+                {
+                    apiKey = token;
+                    return true;
+                }
+            }
+        }
+
+        apiKey = string.Empty;
+        return false;
+    }
+
+    internal static bool IsAdminPortalRequest(HttpContext ctx)
+    {
+        var appSource = HeaderVal(ctx.Request.Headers, "X-App-Source");
+        if (string.Equals(appSource, "ADMIN_PORTAL", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var origin = ctx.Request.Headers.Origin.ToString();
+        return origin.Contains("admin", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static ResolvedAuditActor BuildServiceCallerActor(string? clientName, string? rawActor)
+    {
+        static string? CleanSingleLine(string? value, int maxLen)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return null;
+            }
+
+            var cleaned = new string(value.Where(c => c is not '\r' and not '\n').ToArray()).Trim();
+            return AuditWriter.Truncate(cleaned, maxLen);
+        }
+
+        var client = CleanSingleLine(clientName, 100);
+        var actorVal = CleanSingleLine(rawActor, 150);
+
+        var actorEmail = !string.IsNullOrWhiteSpace(actorVal)
+            ? actorVal
+            : (!string.IsNullOrWhiteSpace(client) ? AuditWriter.Truncate($"service:{client}", 150) : "api-key@system");
+
+        var actorName = !string.IsNullOrWhiteSpace(client)
+            ? client
+            : (!string.IsNullOrWhiteSpace(actorVal) ? actorVal : "API Key Client");
+
+        return new ResolvedAuditActor(null, actorEmail, actorName);
+    }
+
+    internal static async Task<SmsAccessCheck> ValidateSmsAccessAsync(
         HttpContext ctx,
         SqlConnectionFactory db,
         AuditUserCache userCache,
@@ -1079,13 +1265,13 @@ public static partial class SmsEndpoints
         bool requireActiveActor,
         CancellationToken ct)
     {
-        if (!string.IsNullOrWhiteSpace(options.InternalApiKey))
-        {
-            var suppliedKey = ctx.Request.Headers.TryGetValue("X-Sms-Api-Key", out var keyVal)
-                ? keyVal.ToString().Trim()
-                : string.Empty;
+        var hasConfiguredApiKey = !string.IsNullOrWhiteSpace(options.InternalApiKey);
+        var authenticatedViaApiKey = false;
 
-            if (!FixedTimeStringEquals(suppliedKey, options.InternalApiKey.Trim()))
+        if (hasConfiguredApiKey)
+        {
+            if (!TryExtractSmsApiKey(ctx.Request.Headers, out var suppliedKey) ||
+                !FixedTimeStringEquals(suppliedKey, options.InternalApiKey.Trim()))
             {
                 return new SmsAccessCheck(
                     Allowed: false,
@@ -1093,30 +1279,71 @@ public static partial class SmsEndpoints
                     FailureResult: Results.Problem(
                         statusCode: StatusCodes.Status401Unauthorized,
                         title: "Unauthorized SMS gateway request",
-                        detail: "Missing or invalid proxy gateway credential."));
+                        detail: "Missing or invalid SMS API key. Provide X-Sms-Api-Key or Authorization: Bearer <key>."));
             }
+
+            authenticatedViaApiKey = true;
         }
 
         var actor = await AuditRequestContext.ResolveActorAsync(ctx, null, userCache, ct);
-        if (!requireActiveActor || !options.RequireActiveActor)
-        {
-            return new SmsAccessCheck(true, actor, null);
-        }
-
+        var clientName = FirstNonEmpty(
+            HeaderVal(ctx.Request.Headers, "X-Client-Name"),
+            HeaderVal(ctx.Request.Headers, "X-Service-Name"));
         var rawActor = FirstNonEmpty(
             HeaderVal(ctx.Request.Headers, "X-Actor-Email"),
             HeaderVal(ctx.Request.Headers, "X-User-Email"),
             HeaderVal(ctx.Request.Headers, "X-Actor-Id"));
 
+        if (!requireActiveActor || !options.RequireActiveActor)
+        {
+            if (authenticatedViaApiKey &&
+                string.IsNullOrWhiteSpace(actor.ActorEmail) &&
+                string.IsNullOrWhiteSpace(actor.ActorName))
+            {
+                return new SmsAccessCheck(
+                    true,
+                    BuildServiceCallerActor(clientName, rawActor),
+                    null,
+                    AuthenticatedViaApiKey: true);
+            }
+
+            return new SmsAccessCheck(true, actor, null, AuthenticatedViaApiKey: authenticatedViaApiKey);
+        }
+
+        if (authenticatedViaApiKey && !IsAdminPortalRequest(ctx))
+        {
+            ResolvedAuditActor resolvedServiceActor;
+            if (actor.ActorId is not null)
+            {
+                var safeClientName = !string.IsNullOrWhiteSpace(clientName)
+                    ? AuditWriter.Truncate(new string(clientName.Where(c => c is not '\r' and not '\n').ToArray()).Trim(), 100)
+                    : null;
+                resolvedServiceActor = string.IsNullOrWhiteSpace(actor.ActorName) && !string.IsNullOrWhiteSpace(safeClientName)
+                    ? actor with { ActorName = safeClientName }
+                    : actor;
+            }
+            else
+            {
+                resolvedServiceActor = BuildServiceCallerActor(clientName, rawActor);
+            }
+
+            return new SmsAccessCheck(true, resolvedServiceActor, null, AuthenticatedViaApiKey: true);
+        }
+
         if (string.IsNullOrWhiteSpace(rawActor))
         {
+            var missingDetail = !hasConfiguredApiKey
+                ? "Missing X-Actor-Email or X-Actor-Id header for SMS operation. For service-to-service API key calls without a SwitchFiber user, configure Sms:InternalApiKey and send X-Sms-Api-Key."
+                : "Missing X-Actor-Email or X-Actor-Id header for SMS operation.";
+
             return new SmsAccessCheck(
                 Allowed: false,
                 Actor: actor,
                 FailureResult: Results.Problem(
                     statusCode: StatusCodes.Status403Forbidden,
                     title: "Active admin user required",
-                    detail: "Missing X-Actor-Email or X-Actor-Id header for SMS operation."));
+                    detail: missingDetail),
+                AuthenticatedViaApiKey: authenticatedViaApiKey);
         }
 
         await using var conn = db.CreateConnection();
@@ -1150,7 +1377,8 @@ public static partial class SmsEndpoints
                 FailureResult: Results.Problem(
                     statusCode: StatusCodes.Status403Forbidden,
                     title: "Active admin user required",
-                    detail: $"User '{rawActor}' is not an active SwitchFiber user."));
+                    detail: $"User '{rawActor}' is not an active SwitchFiber user."),
+                AuthenticatedViaApiKey: authenticatedViaApiKey);
         }
 
         var displayName = string.Join(' ', new[] { userRow.Fname, userRow.Mname, userRow.Lname }
@@ -1165,7 +1393,7 @@ public static partial class SmsEndpoints
             resolvedEmail,
             string.IsNullOrWhiteSpace(displayName) ? resolvedEmail : displayName);
 
-        return new SmsAccessCheck(true, verifiedActor, null);
+        return new SmsAccessCheck(true, verifiedActor, null, AuthenticatedViaApiKey: authenticatedViaApiKey);
     }
 
     private sealed record ValidatedTemplateInput(
@@ -1422,6 +1650,13 @@ public static partial class SmsEndpoints
 
     private static string? FirstNonEmpty(params string?[] candidates) =>
         candidates.FirstOrDefault(s => !string.IsNullOrWhiteSpace(s));
+
+    private sealed class TemplateLookupRow
+    {
+        public string Code { get; set; } = string.Empty;
+        public string BodyTemplate { get; set; } = string.Empty;
+        public bool IsActive { get; set; }
+    }
 
     private sealed class ActiveUserRow
     {

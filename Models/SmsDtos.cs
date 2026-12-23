@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace SwitchReadApi.Models;
@@ -47,7 +48,9 @@ public sealed class SendSmsRequest
     public List<string>? Recipients { get; set; }
     public string? TemplateCode { get; set; }
     public string? Message { get; set; }
+    public Dictionary<string, JsonElement>? Parameters { get; set; }
     public bool AllowDuplicate { get; set; }
+    public bool? DryRun { get; set; }
 }
 
 public sealed record SendSmsRecipientResult(
@@ -70,7 +73,11 @@ public sealed record SendSmsResponse(
     bool DryRun,
     string Provider,
     string SenderName,
-    IReadOnlyList<SendSmsRecipientResult> Results);
+    IReadOnlyList<SendSmsRecipientResult> Results,
+    string? RenderedMessage = null,
+    string? Encoding = null,
+    int? CharacterCount = null,
+    int? SegmentCount = null);
 
 public sealed class SmsLogDto
 {

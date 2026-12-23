@@ -165,11 +165,25 @@ public sealed class SmsService
             : string.Concat(prefix, trimmed);
     }
 
-    public Task<SmsProviderSendResult> SendSingleAsync(
+    public async Task<SmsProviderSendResult> SendSingleAsync(
         string effectiveRecipient09,
         string finalMessage,
-        CancellationToken ct) =>
-        SendSingleWithOptionsAsync(_options, effectiveRecipient09, finalMessage, ct);
+        CancellationToken ct,
+        bool forceDryRun = false)
+    {
+        var opts = _options;
+        if (!forceDryRun || IsEffectiveDryRun(opts))
+        {
+            return await SendSingleWithOptionsAsync(opts, effectiveRecipient09, finalMessage, ct);
+        }
+
+        var cloned = IntegrationConfigStore.CloneSmsOptions(opts);
+        cloned.DryRun = true;
+        var res = await SendSingleWithOptionsAsync(cloned, effectiveRecipient09, finalMessage, ct);
+        return res.IsDryRun
+            ? res with { Warning = "Dry-run requested by caller (dryRun=true): message logged without calling an external carrier." }
+            : res;
+    }
 
     public async Task<SmsProviderSendResult> SendSingleWithOptionsAsync(
         SmsOptions opts,

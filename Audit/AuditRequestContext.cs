@@ -92,7 +92,7 @@ public static class AuditRequestContext
         if (explicitSource is not null)
         {
             var upper = explicitSource.ToUpperInvariant();
-            if (upper is "ADMIN_PORTAL" or "PUBLIC_WEB" or "MOBILE_TECH_APP" or "API_V2" or "SYSTEM_JOB")
+            if (upper is "ADMIN_PORTAL" or "PUBLIC_WEB" or "MOBILE_TECH_APP" or "API_V2" or "SYSTEM_JOB" or "EXTERNAL_API")
             {
                 return upper;
             }

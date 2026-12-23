@@ -1,6 +1,12 @@
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace SwitchReadApi.Common;
+
+public sealed record SmsTemplateRenderResult(
+    string RenderedText,
+    IReadOnlyList<string> MissingPlaceholders,
+    int ReplacedCount);
 
 public sealed record SmsSegmentAnalysis(
     string Encoding,
@@ -12,6 +18,8 @@ public sealed record SmsSegmentAnalysis(
 
 public static partial class SmsTextHelper
 {
+    public const string DefaultHotline = "09154077565 / 09154077555";
+
     private const string Gsm7BasicChars =
         "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ ÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà";
 
@@ -22,6 +30,15 @@ public static partial class SmsTextHelper
 
     [GeneratedRegex(@"\D", RegexOptions.CultureInvariant)]
     private static partial Regex NonDigitRegex();
+
+    [GeneratedRegex(@"\{\{\s*([A-Za-z0-9_]+)\s*\}\}", RegexOptions.CultureInvariant)]
+    private static partial Regex PlaceholderRegex();
+
+    [GeneratedRegex(@"^[A-Za-z0-9_]{1,64}$", RegexOptions.CultureInvariant)]
+    private static partial Regex ParameterKeyRegex();
+
+    [GeneratedRegex(@"[ \t]{2,}", RegexOptions.CultureInvariant)]
+    private static partial Regex MultiInlineSpaceRegex();
 
     /// <summary>
     /// Normalizes common Philippine mobile inputs (+639..., 639..., 9..., 09...) into 11-digit 09XXXXXXXXX.
@@ -130,6 +147,126 @@ public static partial class SmsTextHelper
             SegmentCount: ucsSegments,
             MaxPerSegment: charCount <= ucsSingle ? ucsSingle : ucsMulti,
             HasNonGsm7: true);
+    }
+
+    public static bool TryExtractTemplateParameters(
+        IReadOnlyDictionary<string, JsonElement>? rawParameters,
+        out Dictionary<string, string> normalized,
+        out Dictionary<string, string[]> errors)
+    {
+        normalized = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        errors = new Dictionary<string, string[]>(StringComparer.Ordinal);
+
+        if (rawParameters is null || rawParameters.Count == 0)
+        {
+            return true;
+        }
+
+        if (rawParameters.Count > 50)
+        {
+            errors["parameters"] = ["At most 50 template parameters are allowed per request."];
+            return false;
+        }
+
+        var invalidKeys = new List<string>();
+
+        foreach (var (rawKey, val) in rawParameters)
+        {
+            var key = (rawKey ?? string.Empty).Trim();
+            if (!ParameterKeyRegex().IsMatch(key))
+            {
+                invalidKeys.Add(string.IsNullOrEmpty(key) ? "(empty)" : key);
+                continue;
+            }
+
+            string converted;
+            switch (val.ValueKind)
+            {
+                case JsonValueKind.String:
+                    converted = val.GetString() ?? string.Empty;
+                    break;
+                case JsonValueKind.Number:
+                    converted = val.GetRawText();
+                    break;
+                case JsonValueKind.True:
+                    converted = "true";
+                    break;
+                case JsonValueKind.False:
+                    converted = "false";
+                    break;
+                case JsonValueKind.Null:
+                case JsonValueKind.Undefined:
+                    converted = string.Empty;
+                    break;
+                default:
+                    errors[$"parameters.{key}"] = [$"Parameter '{key}' must be a string, number, boolean, or null."];
+                    continue;
+            }
+
+            if (converted.Length > 500)
+            {
+                errors[$"parameters.{key}"] = [$"Parameter '{key}' must not exceed 500 characters."];
+                continue;
+            }
+
+            normalized[key] = converted;
+        }
+
+        if (invalidKeys.Count > 0)
+        {
+            errors["parameters"] = [$"Invalid parameter key(s): {string.Join(", ", invalidKeys)}. Keys must be 1-64 alphanumeric or underscore characters."];
+        }
+
+        return errors.Count == 0;
+    }
+
+    public static SmsTemplateRenderResult RenderTemplate(
+        string template,
+        IReadOnlyDictionary<string, string>? parameters,
+        bool collapseInlineSpaces = true)
+    {
+        var lookup = parameters is null
+            ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(parameters, StringComparer.OrdinalIgnoreCase);
+
+        var missing = new List<string>();
+        var missingSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var replacedCount = 0;
+
+        var replaced = PlaceholderRegex().Replace(template ?? string.Empty, match =>
+        {
+            var key = match.Groups[1].Value;
+            if (lookup.TryGetValue(key, out var value))
+            {
+                replacedCount++;
+                return value;
+            }
+
+            if (missingSet.Add(key))
+            {
+                missing.Add(key);
+            }
+
+            return match.Value;
+        });
+
+        string rendered;
+        if (collapseInlineSpaces)
+        {
+            var lines = replaced.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+            for (var i = 0; i < lines.Length; i++)
+            {
+                lines[i] = MultiInlineSpaceRegex().Replace(lines[i], " ").Trim();
+            }
+
+            rendered = string.Join('\n', lines).Trim();
+        }
+        else
+        {
+            rendered = replaced.Trim();
+        }
+
+        return new SmsTemplateRenderResult(rendered, missing, replacedCount);
     }
 
     public static string? Truncate(string? value, int maxLength)
