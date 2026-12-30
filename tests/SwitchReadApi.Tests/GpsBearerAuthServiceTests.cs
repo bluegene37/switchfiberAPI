@@ -142,6 +142,7 @@ public sealed class GpsBearerAuthServiceTests
         var headerB64 = WebEncoders.Base64UrlEncode(JsonSerializer.SerializeToUtf8Bytes(new { alg = "HS256", typ = "JWT" }));
         var payloadB64 = WebEncoders.Base64UrlEncode(JsonSerializer.SerializeToUtf8Bytes(new
         {
+            aud = "switch-api",
             sub = "42",
             email = "tech@switchfiber.ph",
             unique_name = "tech42",
@@ -154,6 +155,20 @@ public sealed class GpsBearerAuthServiceTests
         Assert.True(result.Valid);
         Assert.Equal(42, result.Claims?.UserId);
         Assert.Equal("tech@switchfiber.ph", result.Claims?.Email);
+
+        // Missing or disallowed audience on HS256 must be rejected
+        var badAudPayload = WebEncoders.Base64UrlEncode(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            aud = "other-service",
+            sub = "42",
+            exp = clock.GetUtcNow().AddHours(1).ToUnixTimeSeconds()
+        }));
+        var badAudSig = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), Encoding.ASCII.GetBytes($"{headerB64}.{badAudPayload}"));
+        var badAudJwt = $"{headerB64}.{badAudPayload}.{WebEncoders.Base64UrlEncode(badAudSig)}";
+
+        var badAudResult = await service.ValidateTokenAsync(badAudJwt, CancellationToken.None);
+        Assert.False(badAudResult.Valid);
+        Assert.Equal(StatusCodes.Status401Unauthorized, badAudResult.FailureStatusCode);
     }
 
     [Fact]

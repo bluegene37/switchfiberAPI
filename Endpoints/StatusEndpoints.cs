@@ -785,7 +785,7 @@ public static partial class StatusEndpoints
 
         var itemOrderCols = ResolveItemOrderColumns(paging, spec.ColumnSql);
         var itemsSql = $"""
-            SELECT {SelectColumns}
+            SELECT TOP (2000) {SelectColumns}
             FROM {TableName}
             {whereSql}
             ORDER BY {spec.ColumnSql} {groupDir}, {itemOrderCols};
@@ -1140,21 +1140,8 @@ public static partial class StatusEndpoints
         return "API_V2";
     }
 
-    private static string? ResolveClientIp(HttpContext ctx)
-    {
-        var forwarded = FirstNonEmptyHeader(ctx.Request.Headers, "X-Forwarded-For");
-        if (forwarded is not null)
-        {
-            var commaIdx = forwarded.IndexOf(',');
-            var firstIp = (commaIdx >= 0 ? forwarded[..commaIdx] : forwarded).Trim();
-            if (!string.IsNullOrEmpty(firstIp))
-            {
-                return AuditWriter.Truncate(firstIp, 45);
-            }
-        }
-
-        return AuditWriter.Truncate(ctx.Connection.RemoteIpAddress?.ToString(), 45);
-    }
+    private static string? ResolveClientIp(HttpContext ctx) =>
+        AuditRequestContext.ResolveClientIp(ctx);
 
     private static string? FirstNonEmptyHeader(IHeaderDictionary headers, string key)
     {

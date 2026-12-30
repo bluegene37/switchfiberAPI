@@ -42,6 +42,8 @@ public sealed partial class SettingsAdminAuthService
 {
     public const string TokenHeaderName = "X-Settings-Token";
     private const int MaxFailuresPerWindow = 5;
+    internal const int MaxTrackedRateLimitBuckets = 10_000;
+    private const int PruneIntervalOperations = 256;
     private static readonly TimeSpan RateLimitWindow = TimeSpan.FromMinutes(15);
 
     private static readonly HashSet<string> AllowedRoleCodes = new(StringComparer.OrdinalIgnoreCase)
@@ -74,23 +76,40 @@ public sealed partial class SettingsAdminAuthService
     private readonly SecurityOptions _securityOptions;
     private readonly ILogger<SettingsAdminAuthService> _logger;
     private readonly string _environmentName;
+    private readonly TimeProvider _timeProvider;
     private readonly PasswordHasher<object> _passwordHasher = new();
     private readonly ConcurrentDictionary<string, Queue<DateTimeOffset>> _failedAttempts = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _revokedTokens = new(StringComparer.Ordinal);
+    private int _rateLimitOpCounter;
 
+    [ActivatorUtilitiesConstructor]
     public SettingsAdminAuthService(
         SqlConnectionFactory db,
         IntegrationSecretProtector protector,
         IHostEnvironment hostEnvironment,
         IOptions<SecurityOptions> securityOptions,
         ILogger<SettingsAdminAuthService> logger)
+        : this(db, protector, hostEnvironment, securityOptions, logger, TimeProvider.System)
+    {
+    }
+
+    public SettingsAdminAuthService(
+        SqlConnectionFactory db,
+        IntegrationSecretProtector protector,
+        IHostEnvironment hostEnvironment,
+        IOptions<SecurityOptions> securityOptions,
+        ILogger<SettingsAdminAuthService> logger,
+        TimeProvider timeProvider)
     {
         _db = db;
         _protector = protector;
         _securityOptions = securityOptions.Value;
         _logger = logger;
         _environmentName = IntegrationConfigStore.NormalizeEnvironmentName(hostEnvironment.EnvironmentName);
+        _timeProvider = timeProvider;
     }
+
+    internal int FailedAttemptBucketCount => _failedAttempts.Count;
 
     public async Task<SettingsUnlockOutcome> UnlockAsync(
         HttpContext ctx,
@@ -131,6 +150,10 @@ public sealed partial class SettingsAdminAuthService
                     detail: "Invalid username/email or password."));
         }
 
+        int? lookupId = int.TryParse(trimmedId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedId)
+            ? parsedId
+            : null;
+
         const string sql = """
             SELECT
                 u.id AS Id,
@@ -145,16 +168,20 @@ public sealed partial class SettingsAdminAuthService
                 al.Name AS AccessLevelName
             FROM dbo.[User] u
             LEFT JOIN dbo.accesslevel al ON al.Id = u.accesslevel_id
-            WHERE (u.email IS NOT NULL AND LOWER(LTRIM(RTRIM(u.email))) = LOWER(@Identifier))
-               OR (u.username IS NOT NULL AND LOWER(LTRIM(RTRIM(u.username))) = LOWER(@Identifier))
-               OR CAST(u.id AS NVARCHAR(32)) = @Identifier
+            WHERE u.email = @LookupTrimmed
+               OR u.username = @LookupTrimmed
+               OR (@LookupId IS NOT NULL AND u.id = @LookupId)
             ORDER BY ISNULL(u.active, 0) DESC, u.id ASC;
             """;
 
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct);
         var candidates = (await conn.QueryAsync<UserAuthRow>(
-            new CommandDefinition(sql, new { Identifier = trimmedId }, commandTimeout: 10, cancellationToken: ct)))
+            new CommandDefinition(
+                sql,
+                new { LookupTrimmed = trimmedId, LookupId = lookupId },
+                commandTimeout: 10,
+                cancellationToken: ct)))
             .ToList();
 
         UserAuthRow? matchedActive = null;
@@ -203,7 +230,7 @@ public sealed partial class SettingsAdminAuthService
         ClearFailures(userKey);
 
         var ttlMinutes = Math.Clamp(_securityOptions.SettingsSessionMinutes, 5, 120);
-        var expiresAtUtc = DateTimeOffset.UtcNow.AddMinutes(ttlMinutes);
+        var expiresAtUtc = _timeProvider.GetUtcNow().AddMinutes(ttlMinutes);
         var jti = Guid.NewGuid().ToString("N");
         var payload = new SettingsTokenPayload(
             matchedActive.Id,
@@ -299,7 +326,7 @@ public sealed partial class SettingsAdminAuthService
         }
 
         _revokedTokens[jti] = expiresAtUtc;
-        var now = DateTimeOffset.UtcNow;
+        var now = _timeProvider.GetUtcNow();
         foreach (var kvp in _revokedTokens)
         {
             if (kvp.Value <= now)
@@ -366,6 +393,40 @@ public sealed partial class SettingsAdminAuthService
         return false;
     }
 
+    internal bool ValidateTokenSignatureAndClaims(
+        string rawToken,
+        out int userId,
+        out string jti,
+        out DateTimeOffset expiresAtUtc)
+    {
+        if (TryParseAndVerifyToken(rawToken, out var payload))
+        {
+            userId = payload.Uid;
+            jti = payload.Jti;
+            expiresAtUtc = DateTimeOffset.FromUnixTimeSeconds(payload.Exp);
+            return true;
+        }
+
+        userId = 0;
+        jti = string.Empty;
+        expiresAtUtc = default;
+        return false;
+    }
+
+    internal string IssueTokenForTesting(int userId, string jti, DateTimeOffset expiresAtUtc, string? environmentOverride = null)
+    {
+        var payload = new SettingsTokenPayload(
+            userId,
+            environmentOverride ?? _environmentName,
+            jti,
+            expiresAtUtc.ToUnixTimeSeconds());
+        var payloadBytes = JsonSerializer.SerializeToUtf8Bytes(payload);
+        var payloadB64 = WebEncoders.Base64UrlEncode(payloadBytes);
+        var macBytes = _protector.ComputeTokenMac(Encoding.ASCII.GetBytes(payloadB64));
+        var macB64 = WebEncoders.Base64UrlEncode(macBytes);
+        return $"v1.{payloadB64}.{macB64}";
+    }
+
     private bool TryParseAndVerifyToken(string rawToken, out SettingsTokenPayload payload)
     {
         payload = default!;
@@ -415,7 +476,7 @@ public sealed partial class SettingsAdminAuthService
             return false;
         }
 
-        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var nowUnix = _timeProvider.GetUtcNow().ToUnixTimeSeconds();
         if (parsed.Exp <= nowUnix)
         {
             return false;
@@ -476,8 +537,12 @@ public sealed partial class SettingsAdminAuthService
 
     private bool IsRateLimited(string key)
     {
-        var queue = _failedAttempts.GetOrAdd(key, static _ => new Queue<DateTimeOffset>());
-        var cutoff = DateTimeOffset.UtcNow - RateLimitWindow;
+        if (!_failedAttempts.TryGetValue(key, out var queue))
+        {
+            return false;
+        }
+
+        var cutoff = _timeProvider.GetUtcNow() - RateLimitWindow;
         lock (queue)
         {
             while (queue.Count > 0 && queue.Peek() < cutoff)
@@ -485,14 +550,27 @@ public sealed partial class SettingsAdminAuthService
                 queue.Dequeue();
             }
 
+            if (queue.Count == 0)
+            {
+                _failedAttempts.TryRemove(new KeyValuePair<string, Queue<DateTimeOffset>>(key, queue));
+                return false;
+            }
+
             return queue.Count >= MaxFailuresPerWindow;
         }
     }
 
-    private void RecordFailure(string key)
+    internal void RecordFailure(string key)
     {
+        var now = _timeProvider.GetUtcNow();
+        MaybePruneFailedAttempts(now);
+
+        if (!_failedAttempts.ContainsKey(key) && _failedAttempts.Count >= MaxTrackedRateLimitBuckets)
+        {
+            PruneFailedAttempts(now, enforceCapacityCap: true);
+        }
+
         var queue = _failedAttempts.GetOrAdd(key, static _ => new Queue<DateTimeOffset>());
-        var now = DateTimeOffset.UtcNow;
         var cutoff = now - RateLimitWindow;
         lock (queue)
         {
@@ -502,6 +580,57 @@ public sealed partial class SettingsAdminAuthService
             }
 
             queue.Enqueue(now);
+        }
+    }
+
+    private void MaybePruneFailedAttempts(DateTimeOffset now)
+    {
+        var count = Interlocked.Increment(ref _rateLimitOpCounter);
+        if ((count & (PruneIntervalOperations - 1)) == 0 || _failedAttempts.Count >= MaxTrackedRateLimitBuckets)
+        {
+            PruneFailedAttempts(now, enforceCapacityCap: _failedAttempts.Count >= MaxTrackedRateLimitBuckets);
+        }
+    }
+
+    private void PruneFailedAttempts(DateTimeOffset now, bool enforceCapacityCap)
+    {
+        var cutoff = now - RateLimitWindow;
+        foreach (var kvp in _failedAttempts)
+        {
+            bool empty;
+            lock (kvp.Value)
+            {
+                while (kvp.Value.Count > 0 && kvp.Value.Peek() < cutoff)
+                {
+                    kvp.Value.Dequeue();
+                }
+
+                empty = kvp.Value.Count == 0;
+            }
+
+            if (empty)
+            {
+                _failedAttempts.TryRemove(kvp);
+            }
+        }
+
+        if (!enforceCapacityCap || _failedAttempts.Count < MaxTrackedRateLimitBuckets)
+        {
+            return;
+        }
+
+        var toEvict = _failedAttempts.Count - MaxTrackedRateLimitBuckets + 1;
+        foreach (var key in _failedAttempts.Keys)
+        {
+            if (toEvict <= 0)
+            {
+                break;
+            }
+
+            if (_failedAttempts.TryRemove(key, out _))
+            {
+                toEvict--;
+            }
         }
     }
 

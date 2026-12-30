@@ -247,10 +247,11 @@ public static class RadiusUserEndpoints
                    OR (TRY_CAST(@Key AS INT) IS NOT NULL AND b.ID = TRY_CAST(@Key AS INT));
                 """;
 
-            var stripSecrets = includeSecrets == false;
+            var stripPassword = includeSecrets == false;
+            var stripOtpSecret = includeSecrets != true;
             var items = await conn.QueryAsync<RadiusUserRecordDto?, RadiusBillingDetailDto, RadiusUserItemDto>(
                 new CommandDefinition(sql, new { Key = key }, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct),
-                (ru, bd) => MapItem(ru, bd, stripSecrets),
+                (ru, bd) => MapItem(ru, bd, stripPassword, stripOtpSecret),
                 splitOn: "Id");
 
             var item = items.FirstOrDefault();
@@ -314,13 +315,15 @@ public static class RadiusUserEndpoints
             OrderByHelper.Resolve(paging.SortBy, paging.SortDir, SortAllowlist, "ORDER BY b.ID DESC", tieBreakerColumnSql: "b.ID"),
             "b.ID",
             hasSearchId);
-        var stripSecrets = includeSecrets == false;
+        var stripPassword = includeSecrets == false;
+        var stripOtpSecret = includeSecrets != true;
 
         if (!forcePaged &&
             !paging.IsPagedRequested &&
             string.IsNullOrEmpty(whereSql) &&
             paging.SortBy is null &&
-            !stripSecrets)
+            !stripPassword &&
+            stripOtpSecret)
         {
             var fullSql = $"SELECT {FullSelectColumns} FROM {JoinFromSql} ORDER BY b.ID DESC;";
             return await snapshotCache.ExecuteSnapshotAsync<RadiusUserItemDto>(
@@ -332,7 +335,7 @@ public static class RadiusUserEndpoints
                 {
                     var rows = await conn.QueryAsync<RadiusUserRecordDto?, RadiusBillingDetailDto, RadiusUserItemDto>(
                         new CommandDefinition(fullSql, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: token),
-                        static (ru, bd) => MapItem(ru, bd, stripSecrets: false),
+                        static (ru, bd) => MapItem(ru, bd, stripPassword: false, stripOtpSecret: true),
                         splitOn: "Id");
                     return rows.AsList();
                 },
@@ -369,7 +372,7 @@ public static class RadiusUserEndpoints
 
             var totalCount = await multi.ReadSingleAsync<int>();
             var items = multi.Read<RadiusUserRecordDto?, RadiusBillingDetailDto, RadiusUserItemDto>(
-                (ru, bd) => MapItem(ru, bd, stripSecrets),
+                (ru, bd) => MapItem(ru, bd, stripPassword, stripOtpSecret),
                 splitOn: "Id").AsList();
 
             ctx.Response.Headers["X-Total-Count"] = totalCount.ToString();
@@ -380,7 +383,7 @@ public static class RadiusUserEndpoints
             var sql = $"SELECT {FullSelectColumns} FROM {JoinFromSql} {whereSql} {orderBy};";
             var items = (await conn.QueryAsync<RadiusUserRecordDto?, RadiusBillingDetailDto, RadiusUserItemDto>(
                 new CommandDefinition(sql, filter.Parameters, commandTimeout: db.CommandTimeoutSeconds, cancellationToken: ct),
-                (ru, bd) => MapItem(ru, bd, stripSecrets),
+                (ru, bd) => MapItem(ru, bd, stripPassword, stripOtpSecret),
                 splitOn: "Id")).AsList();
 
             ctx.Response.Headers["X-Total-Count"] = items.Count.ToString();
@@ -388,7 +391,7 @@ public static class RadiusUserEndpoints
         }
     }
 
-    private static RadiusUserItemDto MapItem(RadiusUserRecordDto? ru, RadiusBillingDetailDto bd, bool stripSecrets)
+    private static RadiusUserItemDto MapItem(RadiusUserRecordDto? ru, RadiusBillingDetailDto bd, bool stripPassword, bool stripOtpSecret)
     {
         var radius = ru ?? new RadiusUserRecordDto
         {
@@ -399,9 +402,13 @@ public static class RadiusUserEndpoints
             SharedUsers = 1
         };
 
-        if (stripSecrets)
+        if (stripPassword)
         {
             radius.Password = null;
+        }
+
+        if (stripOtpSecret)
+        {
             radius.OtpSecret = null;
         }
 

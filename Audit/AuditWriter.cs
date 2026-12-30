@@ -54,6 +54,9 @@ public sealed class AuditWriter
     private readonly SqlConnectionFactory _db;
     private readonly IOutputCacheStore _outputCacheStore;
     private readonly ILogger<AuditWriter> _logger;
+    private long _directWriteFailures;
+
+    public long DirectWriteFailures => Interlocked.Read(ref _directWriteFailures);
 
     public AuditWriter(
         SqlConnectionFactory db,
@@ -95,6 +98,7 @@ public sealed class AuditWriter
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            Interlocked.Increment(ref _directWriteFailures);
             _logger.LogWarning(
                 ex,
                 "Failed to write direct audit event for {EntityName} {RecordId} ({Action}).",
@@ -115,61 +119,108 @@ public sealed class AuditWriter
         bool dedupAgainstApiV2,
         CancellationToken ct = default)
     {
-        const string baseInsertSql = """
-            INSERT INTO dbo.AuditLogs (
-                EntityName, RecordId, RecordKey, SecondaryKey, [Action],
-                ChangedFields, ChangesJson, ActorId, ActorEmail, ActorName,
-                [Source], IpAddress, UserAgent, OccurredAtUtc, CaptureMethod,
-                CdcLsn, CdcSeqVal
-            )
-            SELECT
-                @EntityName, @RecordId, @RecordKey, @SecondaryKey, @Action,
-                @ChangedFields, @ChangesJson, @ActorId, @ActorEmail, @ActorName,
-                @Source, @IpAddress, @UserAgent, @OccurredAtUtc, @CaptureMethod,
-                @CdcLsn, @CdcSeqVal
-            WHERE NOT EXISTS (
-                SELECT 1 FROM dbo.AuditLogs
-                WHERE EntityName = @EntityName
-                  AND CdcLsn = @CdcLsn
-                  AND CdcSeqVal = @CdcSeqVal
-            );
-            """;
-
-        const string dedupInsertSql = """
-            INSERT INTO dbo.AuditLogs (
-                EntityName, RecordId, RecordKey, SecondaryKey, [Action],
-                ChangedFields, ChangesJson, ActorId, ActorEmail, ActorName,
-                [Source], IpAddress, UserAgent, OccurredAtUtc, CaptureMethod,
-                CdcLsn, CdcSeqVal
-            )
-            SELECT
-                @EntityName, @RecordId, @RecordKey, @SecondaryKey, @Action,
-                @ChangedFields, @ChangesJson, @ActorId, @ActorEmail, @ActorName,
-                @Source, @IpAddress, @UserAgent, @OccurredAtUtc, @CaptureMethod,
-                @CdcLsn, @CdcSeqVal
-            WHERE NOT EXISTS (
-                SELECT 1 FROM dbo.AuditLogs
-                WHERE EntityName = @EntityName
-                  AND CdcLsn = @CdcLsn
-                  AND CdcSeqVal = @CdcSeqVal
-            )
-              AND NOT EXISTS (
-                SELECT 1 FROM dbo.AuditLogs
-                WHERE EntityName = @EntityName
-                  AND RecordId = @RecordId
-                  AND [Action] = @Action
-                  AND CaptureMethod = 'API_V2'
-                  AND ABS(DATEDIFF(SECOND, OccurredAtUtc, @OccurredAtUtc)) <= 20
-            );
-            """;
-
         var insertedCount = 0;
-        foreach (var entry in entries)
+        if (entries.Count > 0)
         {
-            var sqlToRun = (dedupAgainstApiV2 || entry.DedupAgainstApiV2) ? dedupInsertSql : baseInsertSql;
-            var parameters = BuildInsertParameters(entry);
-            insertedCount += await conn.ExecuteAsync(
-                new CommandDefinition(sqlToRun, parameters, transaction: tx, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+            const string batchInsertSql = """
+                INSERT INTO dbo.AuditLogs (
+                    EntityName, RecordId, RecordKey, SecondaryKey, [Action],
+                    ChangedFields, ChangesJson, ActorId, ActorEmail, ActorName,
+                    [Source], IpAddress, UserAgent, OccurredAtUtc, CaptureMethod,
+                    CdcLsn, CdcSeqVal
+                )
+                SELECT
+                    j.entityName,
+                    j.recordId,
+                    j.recordKey,
+                    j.secondaryKey,
+                    j.[action],
+                    j.changedFields,
+                    j.changesJson,
+                    j.actorId,
+                    j.actorEmail,
+                    j.actorName,
+                    j.[source],
+                    j.ipAddress,
+                    j.userAgent,
+                    j.occurredAtUtc,
+                    j.captureMethod,
+                    CONVERT(VARBINARY(10), j.cdcLsnHex, 1),
+                    CONVERT(VARBINARY(10), j.cdcSeqValHex, 1)
+                FROM OPENJSON(@EntriesJson) WITH (
+                    entityName NVARCHAR(64) '$.entityName',
+                    recordId NVARCHAR(64) '$.recordId',
+                    recordKey NVARCHAR(100) '$.recordKey',
+                    secondaryKey NVARCHAR(100) '$.secondaryKey',
+                    [action] VARCHAR(16) '$.action',
+                    changedFields NVARCHAR(1000) '$.changedFields',
+                    changesJson NVARCHAR(MAX) '$.changesJson',
+                    actorId NVARCHAR(64) '$.actorId',
+                    actorEmail NVARCHAR(150) '$.actorEmail',
+                    actorName NVARCHAR(150) '$.actorName',
+                    [source] VARCHAR(40) '$.source',
+                    ipAddress VARCHAR(45) '$.ipAddress',
+                    userAgent NVARCHAR(250) '$.userAgent',
+                    occurredAtUtc DATETIME2 '$.occurredAtUtc',
+                    captureMethod VARCHAR(16) '$.captureMethod',
+                    cdcLsnHex VARCHAR(24) '$.cdcLsnHex',
+                    cdcSeqValHex VARCHAR(24) '$.cdcSeqValHex',
+                    dedupApiV2 BIT '$.dedupApiV2'
+                ) j
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM dbo.AuditLogs a
+                    WHERE a.EntityName = j.entityName
+                      AND a.CdcLsn = CONVERT(VARBINARY(10), j.cdcLsnHex, 1)
+                      AND a.CdcSeqVal = CONVERT(VARBINARY(10), j.cdcSeqValHex, 1)
+                )
+                  AND (
+                    j.dedupApiV2 = 0
+                    OR NOT EXISTS (
+                        SELECT 1 FROM dbo.AuditLogs a
+                        WHERE a.EntityName = j.entityName
+                          AND a.RecordId = j.recordId
+                          AND a.[Action] = j.[action]
+                          AND a.CaptureMethod = 'API_V2'
+                          AND ABS(DATEDIFF(SECOND, a.OccurredAtUtc, j.occurredAtUtc)) <= 20
+                    )
+                );
+                """;
+
+            var payload = new List<CdcBatchRowPayload>(entries.Count);
+            foreach (var entry in entries)
+            {
+                payload.Add(new CdcBatchRowPayload(
+                    EntityName: TruncateRequired(entry.EntityName, 64),
+                    RecordId: TruncateRequired(entry.RecordId, 64),
+                    RecordKey: Truncate(entry.RecordKey, 100),
+                    SecondaryKey: Truncate(entry.SecondaryKey, 100),
+                    Action: TruncateRequired(entry.Action, 16),
+                    ChangedFields: entry.ChangedFields,
+                    ChangesJson: entry.ChangesJson,
+                    ActorId: Truncate(entry.ActorId, 64),
+                    ActorEmail: Truncate(entry.ActorEmail, 150),
+                    ActorName: Truncate(entry.ActorName, 150),
+                    Source: TruncateRequired(entry.Source, 40),
+                    IpAddress: Truncate(entry.IpAddress, 45),
+                    UserAgent: Truncate(entry.UserAgent, 250),
+                    OccurredAtUtc: entry.OccurredAtUtc,
+                    CaptureMethod: TruncateRequired(entry.CaptureMethod, 16),
+                    CdcLsnHex: entry.CdcLsn is { Length: > 0 } ? $"0x{Convert.ToHexString(entry.CdcLsn)}" : null,
+                    CdcSeqValHex: entry.CdcSeqVal is { Length: > 0 } ? $"0x{Convert.ToHexString(entry.CdcSeqVal)}" : null,
+                    DedupApiV2: dedupAgainstApiV2 || entry.DedupAgainstApiV2));
+            }
+
+            var entriesJson = JsonSerializer.Serialize(payload, BatchJsonOptions);
+            var batchParams = new DynamicParameters();
+            batchParams.Add("EntriesJson", entriesJson, DbType.String, size: -1);
+
+            insertedCount = await conn.ExecuteAsync(
+                new CommandDefinition(
+                    batchInsertSql,
+                    batchParams,
+                    transaction: tx,
+                    commandTimeout: _db.CommandTimeoutSeconds,
+                    cancellationToken: ct));
         }
 
         const string checkpointSql = """
@@ -407,6 +458,39 @@ public sealed class AuditWriter
         var cut = joined.LastIndexOf(',', MaxChangedFieldsLength - 5);
         return cut > 0 ? $"{joined[..cut]},..." : joined[..MaxChangedFieldsLength];
     }
+
+    private static readonly JsonSerializerOptions BatchJsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = JsonIgnoreCondition.Never,
+        WriteIndented = false
+    };
+
+    private static string TruncateRequired(string value, int maxLength)
+    {
+        var trimmed = value.Trim();
+        return trimmed.Length <= maxLength ? trimmed : trimmed[..maxLength];
+    }
+
+    private sealed record CdcBatchRowPayload(
+        string EntityName,
+        string RecordId,
+        string? RecordKey,
+        string? SecondaryKey,
+        string Action,
+        string? ChangedFields,
+        string? ChangesJson,
+        string? ActorId,
+        string? ActorEmail,
+        string? ActorName,
+        string Source,
+        string? IpAddress,
+        string? UserAgent,
+        DateTime OccurredAtUtc,
+        string CaptureMethod,
+        string? CdcLsnHex,
+        string? CdcSeqValHex,
+        bool DedupApiV2);
 
     private sealed record AuditFieldDiff(
         [property: JsonPropertyName("old")] object? Old,

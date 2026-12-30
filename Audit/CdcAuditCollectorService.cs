@@ -45,6 +45,8 @@ public sealed class CdcAuditCollectorService : BackgroundService
     private string? _lastError;
 
     private IReadOnlyList<AuditEntitySpec>? _activeEntities;
+    private DateTimeOffset _activeEntitiesLoadedAtUtc = DateTimeOffset.MinValue;
+    private static readonly TimeSpan ActiveEntitiesRefreshInterval = TimeSpan.FromMinutes(10);
     private Dictionary<string, CheckpointState> _cachedCheckpoints = new(StringComparer.OrdinalIgnoreCase);
 
     public CdcAuditCollectorService(
@@ -183,18 +185,20 @@ public sealed class CdcAuditCollectorService : BackgroundService
                 _cachedCheckpoints = await LoadCheckpointsAsync(cpConn, ct);
             }
 
-            // 1-query idle fast-path: MAX(__$start_lsn) per capture table (backward clustered index seek).
-            var maxLsns = await QueryMaxLsnsAsync(entities, ct);
+            // 1-query idle fast-path: latest (__$start_lsn, __$seqval) per capture table (backward clustered index seek).
+            var maxPositions = await QueryMaxPositionsAsync(entities, ct);
             var hasPendingWork = false;
             foreach (var entity in entities)
             {
-                if (!maxLsns.TryGetValue(entity.CaptureInstance, out var maxLsn) || maxLsn is null)
+                if (!maxPositions.TryGetValue(entity.CaptureInstance, out var maxPos) ||
+                    maxPos.MaxLsn is null ||
+                    maxPos.MaxSeqVal is null)
                 {
                     continue;
                 }
 
                 if (!_cachedCheckpoints.TryGetValue(entity.CaptureInstance, out var cp) ||
-                    CompareBinary(maxLsn, cp.LastLsn) > 0)
+                    ComparePosition(maxPos.MaxLsn, maxPos.MaxSeqVal, cp.LastLsn, cp.LastSeqVal) > 0)
                 {
                     hasPendingWork = true;
                     break;
@@ -226,7 +230,9 @@ public sealed class CdcAuditCollectorService : BackgroundService
 
                 foreach (var entity in entities)
                 {
-                    if (!maxLsns.TryGetValue(entity.CaptureInstance, out var maxLsn) || maxLsn is null)
+                    if (!maxPositions.TryGetValue(entity.CaptureInstance, out var maxPos) ||
+                        maxPos.MaxLsn is null ||
+                        maxPos.MaxSeqVal is null)
                     {
                         continue;
                     }
@@ -235,7 +241,7 @@ public sealed class CdcAuditCollectorService : BackgroundService
                         ? existingCp
                         : new CheckpointState(ZeroBinary10, ZeroBinary10);
 
-                    if (CompareBinary(maxLsn, cp.LastLsn) < 0)
+                    if (ComparePosition(maxPos.MaxLsn, maxPos.MaxSeqVal, cp.LastLsn, cp.LastSeqVal) <= 0)
                     {
                         continue;
                     }
@@ -289,7 +295,10 @@ public sealed class CdcAuditCollectorService : BackgroundService
 
     private async Task<IReadOnlyList<AuditEntitySpec>> EnsureActiveEntitiesAsync(CancellationToken ct)
     {
-        if (_activeEntities is not null && _activeEntities.Count > 0)
+        var now = DateTimeOffset.UtcNow;
+        if (_activeEntities is not null &&
+            _activeEntities.Count > 0 &&
+            (now - _activeEntitiesLoadedAtUtc) < ActiveEntitiesRefreshInterval)
         {
             return _activeEntities;
         }
@@ -307,6 +316,7 @@ public sealed class CdcAuditCollectorService : BackgroundService
             .ToList();
 
         _activeEntities = matched;
+        _activeEntitiesLoadedAtUtc = now;
         return matched;
     }
 
@@ -330,24 +340,24 @@ public sealed class CdcAuditCollectorService : BackgroundService
         return map;
     }
 
-    private async Task<Dictionary<string, byte[]?>> QueryMaxLsnsAsync(
+    private async Task<Dictionary<string, MaxPositionRow>> QueryMaxPositionsAsync(
         IReadOnlyList<AuditEntitySpec> entities,
         CancellationToken ct)
     {
-        var unionParts = entities.Select(e =>
-            $"SELECT N'{e.CaptureInstance}' AS CaptureInstance, MAX(__$start_lsn) AS MaxLsn FROM cdc.[{e.CaptureInstance}_CT]");
+        var unionParts = entities.Select((e, i) =>
+            $"SELECT CaptureInstance, MaxLsn, MaxSeqVal FROM (SELECT TOP (1) N'{e.CaptureInstance}' AS CaptureInstance, __$start_lsn AS MaxLsn, __$seqval AS MaxSeqVal FROM cdc.[{e.CaptureInstance}_CT] ORDER BY __$start_lsn DESC, __$seqval DESC) AS q{i}");
         var sql = string.Join("\nUNION ALL\n", unionParts) + ";";
 
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct);
 
-        var rows = await conn.QueryAsync<MaxLsnRow>(
+        var rows = await conn.QueryAsync<MaxPositionRow>(
             new CommandDefinition(sql, commandTimeout: 20, cancellationToken: ct));
 
-        var result = new Dictionary<string, byte[]?>(StringComparer.OrdinalIgnoreCase);
+        var result = new Dictionary<string, MaxPositionRow>(StringComparer.OrdinalIgnoreCase);
         foreach (var row in rows)
         {
-            result[row.CaptureInstance] = row.MaxLsn;
+            result[row.CaptureInstance] = row;
         }
 
         return result;
@@ -688,6 +698,12 @@ public sealed class CdcAuditCollectorService : BackgroundService
         return dict;
     }
 
+    internal static int ComparePosition(byte[] lsnA, byte[] seqA, byte[] lsnB, byte[] seqB)
+    {
+        var lsnCmp = CompareBinary(lsnA, lsnB);
+        return lsnCmp != 0 ? lsnCmp : CompareBinary(seqA, seqB);
+    }
+
     private static int CompareBinary(byte[] a, byte[] b)
     {
         var len = Math.Min(a.Length, b.Length);
@@ -712,10 +728,11 @@ public sealed class CdcAuditCollectorService : BackgroundService
         public byte[]? LastSeqVal { get; set; }
     }
 
-    private sealed class MaxLsnRow
+    private sealed class MaxPositionRow
     {
         public string CaptureInstance { get; set; } = string.Empty;
         public byte[]? MaxLsn { get; set; }
+        public byte[]? MaxSeqVal { get; set; }
     }
 
     private sealed class CdcEventGroup(byte[] startLsn, byte[] seqVal, DateTime commitTimeUtc)

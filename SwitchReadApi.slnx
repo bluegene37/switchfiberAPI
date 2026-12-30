@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="SwitchReadApi.csproj" />
+  <Project Path="tests/SwitchReadApi.Tests/SwitchReadApi.Tests.csproj" />
+</Solution>

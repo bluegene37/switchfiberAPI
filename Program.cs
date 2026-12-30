@@ -1,10 +1,17 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.IO.Compression;
+using System.Net;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading.RateLimiting;
 using Dapper;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.ResponseCompression;
+using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.OpenApi;
 using QuestPDF.Infrastructure;
 using Scalar.AspNetCore;
@@ -70,7 +77,61 @@ builder.Services.AddSingleton<GpsRollupService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<GpsRollupService>());
 builder.Services.AddSingleton<HostServiceInspector>();
 builder.Services.AddSingleton<InventoryService>();
+builder.Services.AddMemoryCache();
 builder.Services.AddProblemDetails();
+
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    options.KnownIPNetworks.Clear();
+    options.KnownProxies.Clear();
+    options.KnownProxies.Add(IPAddress.Loopback);
+    options.KnownProxies.Add(IPAddress.IPv6Loopback);
+});
+
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.OnRejected = async (context, cancellationToken) =>
+    {
+        var retryAfterSeconds = context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter)
+            ? Math.Max(1, (int)Math.Ceiling(retryAfter.TotalSeconds))
+            : 60;
+        context.HttpContext.Response.Headers["Retry-After"] = retryAfterSeconds.ToString(CultureInfo.InvariantCulture);
+
+        await Results.Problem(
+            statusCode: StatusCodes.Status429TooManyRequests,
+            title: "Too many requests",
+            detail: $"Rate limit exceeded. Retry after {retryAfterSeconds} seconds.")
+            .ExecuteAsync(context.HttpContext);
+    };
+
+    options.AddPolicy("AuthEndpoints", context =>
+    {
+        var clientIp = AuditRequestContext.ResolveClientIp(context) ?? "unknown";
+        return RateLimitPartition.GetFixedWindowLimiter(
+            $"auth:{clientIp}",
+            _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 30,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0
+            });
+    });
+
+    options.AddPolicy("ContractPdf", context =>
+    {
+        var clientIp = AuditRequestContext.ResolveClientIp(context) ?? "unknown";
+        return RateLimitPartition.GetFixedWindowLimiter(
+            $"contract-pdf:{clientIp}",
+            _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 20,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0
+            });
+    });
+});
 
 builder.Services.ConfigureHttpJsonOptions(options =>
 {
@@ -222,6 +283,9 @@ builder.Services.AddOpenApi("v1", options =>
 
 var app = builder.Build();
 
+app.UseForwardedHeaders();
+app.UseExceptionHandler();
+
 app.Use(async (context, next) =>
 {
     var sw = Stopwatch.StartNew();
@@ -229,6 +293,9 @@ app.Use(async (context, next) =>
         ? "v2"
         : "v1";
 
+    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+    context.Response.Headers["X-Frame-Options"] = "DENY";
+    context.Response.Headers["Referrer-Policy"] = "strict-origin-when-cross-origin";
     context.Response.Headers["X-ReadApi-Source"] = "SwitchReadApi";
     context.Response.Headers["X-Api-Version"] = apiVersion;
     context.Response.OnStarting(() =>
@@ -246,13 +313,14 @@ app.Use(async (context, next) =>
             "Slow request {Method} {Path}{Query} took {ElapsedMs} ms (Status {StatusCode})",
             context.Request.Method,
             context.Request.Path,
-            context.Request.QueryString,
+            RedactSensitiveQueryString(context.Request.QueryString),
             sw.ElapsedMilliseconds,
             context.Response.StatusCode);
     }
 });
 
 app.UseCors("SwitchCors");
+app.UseRateLimiter();
 app.UseResponseCompression();
 app.Use(async (context, next) =>
 {
@@ -290,23 +358,26 @@ app.Use(async (context, next) =>
 });
 app.UseOutputCache();
 
-app.MapOpenApi("/openapi/{documentName}.json");
-app.MapOpenApi("/api/v2/openapi/{documentName}.json");
+if (!app.Environment.IsProduction())
+{
+    app.MapOpenApi("/openapi/{documentName}.json");
+    app.MapOpenApi("/api/v2/openapi/{documentName}.json");
 
-app.MapScalarApiReference("/scalar/v1", options => options
-    .WithTitle("SwitchFiber API v1")
-    .WithOpenApiRoutePattern("/openapi/{documentName}.json")
-    .AddDocument("v1", "SwitchFiber API v1", isDefault: true)
-    .WithDynamicBaseServerUrl(true));
+    app.MapScalarApiReference("/scalar/v1", options => options
+        .WithTitle("SwitchFiber API v1")
+        .WithOpenApiRoutePattern("/openapi/{documentName}.json")
+        .AddDocument("v1", "SwitchFiber API v1", isDefault: true)
+        .WithDynamicBaseServerUrl(true));
 
-Action<ScalarOptions> configureScalarV2 = options => options
-    .WithTitle("SwitchFiber API v2")
-    .WithOpenApiRoutePattern("/api/v2/openapi/{documentName}.json")
-    .AddDocument("v2", "SwitchFiber API v2", isDefault: true)
-    .WithDynamicBaseServerUrl(true);
+    Action<ScalarOptions> configureScalarV2 = options => options
+        .WithTitle("SwitchFiber API v2")
+        .WithOpenApiRoutePattern("/api/v2/openapi/{documentName}.json")
+        .AddDocument("v2", "SwitchFiber API v2", isDefault: true)
+        .WithDynamicBaseServerUrl(true);
 
-app.MapScalarApiReference("/scalar/v2", configureScalarV2);
-app.MapScalarApiReference("/api/v2/docs", configureScalarV2);
+    app.MapScalarApiReference("/scalar/v2", configureScalarV2);
+    app.MapScalarApiReference("/api/v2/docs", configureScalarV2);
+}
 
 IResult BuildHealthResult(string version) => Results.Ok(new
 {
@@ -317,7 +388,7 @@ IResult BuildHealthResult(string version) => Results.Ok(new
     timestampUtc = DateTime.UtcNow
 });
 
-async Task<IResult> CheckDatabaseHealthAsync(string version, SqlConnectionFactory db, CancellationToken ct)
+async Task<IResult> CheckDatabaseHealthAsync(string version, SqlConnectionFactory db, AuditWriter auditWriter, CancellationToken ct)
 {
     var sw = Stopwatch.StartNew();
     try
@@ -331,12 +402,19 @@ async Task<IResult> CheckDatabaseHealthAsync(string version, SqlConnectionFactor
             status = "healthy",
             apiVersion = version,
             database = db.GetSafeDatabaseName(),
-            latencyMs = sw.ElapsedMilliseconds
+            latencyMs = sw.ElapsedMilliseconds,
+            directAuditWriteFailures = auditWriter.DirectWriteFailures
         });
     }
     catch (Exception ex)
     {
         sw.Stop();
+        app.Logger.LogError(
+            ex,
+            "Database health check failed for {ApiVersion} ({Database}) after {ElapsedMs} ms.",
+            version,
+            db.GetSafeDatabaseName(),
+            sw.ElapsedMilliseconds);
         return Results.Json(
             new
             {
@@ -344,7 +422,8 @@ async Task<IResult> CheckDatabaseHealthAsync(string version, SqlConnectionFactor
                 apiVersion = version,
                 database = db.GetSafeDatabaseName(),
                 latencyMs = sw.ElapsedMilliseconds,
-                error = ex.GetType().Name
+                error = ex.GetType().Name,
+                directAuditWriteFailures = auditWriter.DirectWriteFailures
             },
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
@@ -353,10 +432,10 @@ async Task<IResult> CheckDatabaseHealthAsync(string version, SqlConnectionFactor
 app.MapGet("/health", () => BuildHealthResult("v1")).WithTags("Health");
 app.MapGet("/api/v2/health", () => BuildHealthResult("v2")).WithTags("Health v2");
 
-app.MapGet("/health/db", (SqlConnectionFactory db, CancellationToken ct) =>
-    CheckDatabaseHealthAsync("v1", db, ct)).WithTags("Health");
-app.MapGet("/api/v2/health/db", (SqlConnectionFactory db, CancellationToken ct) =>
-    CheckDatabaseHealthAsync("v2", db, ct)).WithTags("Health v2");
+app.MapGet("/health/db", (SqlConnectionFactory db, AuditWriter auditWriter, CancellationToken ct) =>
+    CheckDatabaseHealthAsync("v1", db, auditWriter, ct)).WithTags("Health");
+app.MapGet("/api/v2/health/db", (SqlConnectionFactory db, AuditWriter auditWriter, CancellationToken ct) =>
+    CheckDatabaseHealthAsync("v2", db, auditWriter, ct)).WithTags("Health v2");
 
 app.MapPaymentsEndpoints();
 app.MapInvoicesEndpoints();
@@ -382,4 +461,60 @@ app.MapLcpNapLocationsEndpoints();
 
 app.Run();
 
-public partial class Program;
+public partial class Program
+{
+    private static readonly HashSet<string> SensitiveQueryKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "secret",
+        "token",
+        "key",
+        "apikey",
+        "api_key",
+        "password"
+    };
+
+    internal static string RedactSensitiveQueryString(QueryString queryString)
+    {
+        if (!queryString.HasValue || string.IsNullOrEmpty(queryString.Value))
+        {
+            return string.Empty;
+        }
+
+        var parsed = QueryHelpers.ParseQuery(queryString.Value);
+        if (parsed.Count == 0)
+        {
+            return queryString.Value;
+        }
+
+        var sb = new StringBuilder(queryString.Value.Length);
+        var first = true;
+        foreach (var kvp in parsed)
+        {
+            var isSensitive = SensitiveQueryKeys.Contains(kvp.Key);
+            var values = kvp.Value;
+            if (values.Count == 0)
+            {
+                sb.Append(first ? '?' : '&');
+                first = false;
+                sb.Append(Uri.EscapeDataString(kvp.Key));
+                if (isSensitive)
+                {
+                    sb.Append("=[REDACTED]");
+                }
+
+                continue;
+            }
+
+            foreach (var v in values)
+            {
+                sb.Append(first ? '?' : '&');
+                first = false;
+                sb.Append(Uri.EscapeDataString(kvp.Key));
+                sb.Append('=');
+                sb.Append(isSensitive ? "[REDACTED]" : Uri.EscapeDataString(v ?? string.Empty));
+            }
+        }
+
+        return sb.ToString();
+    }
+}

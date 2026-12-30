@@ -114,6 +114,10 @@ public sealed class PasswordLifecycleService
     private const int AuthFailMaxPerWindow = 5;
     private static readonly TimeSpan AuthFailWindow = TimeSpan.FromMinutes(15);
 
+    internal const int MaxTrackedRateBuckets = 10_000;
+    private const int PruneIntervalOperations = 256;
+    private static readonly TimeSpan MaxTrackedWindow = TimeSpan.FromHours(1);
+
     private readonly IPasswordLifecycleRepository _repo;
     private readonly IPasswordEmailSender _emailSender;
     private readonly IPasswordTelemetrySink _telemetry;
@@ -124,6 +128,9 @@ public sealed class PasswordLifecycleService
     private readonly PasswordHasher<object> _passwordHasher = new();
 
     private readonly ConcurrentDictionary<string, Queue<DateTimeOffset>> _rateBuckets = new(StringComparer.Ordinal);
+    private int _rateBucketOpCounter;
+
+    internal int RateBucketCount => _rateBuckets.Count;
 
     [ActivatorUtilitiesConstructor]
     public PasswordLifecycleService(
@@ -1306,14 +1313,31 @@ public sealed class PasswordLifecycleService
                 queue.Dequeue();
             }
 
+            if (queue.Count == 0)
+            {
+                _rateBuckets.TryRemove(new KeyValuePair<string, Queue<DateTimeOffset>>(key, queue));
+                return false;
+            }
+
             return queue.Count >= maxCount;
         }
     }
 
-    private void RecordHit(string key, TimeSpan window)
+    internal void RecordHit(string key, TimeSpan window)
     {
-        var queue = _rateBuckets.GetOrAdd(key, static _ => new Queue<DateTimeOffset>());
         var now = _timeProvider.GetUtcNow();
+        var op = Interlocked.Increment(ref _rateBucketOpCounter);
+        if ((op & (PruneIntervalOperations - 1)) == 0 || _rateBuckets.Count >= MaxTrackedRateBuckets)
+        {
+            PruneRateBuckets(now, enforceCapacityCap: _rateBuckets.Count >= MaxTrackedRateBuckets);
+        }
+
+        if (!_rateBuckets.ContainsKey(key) && _rateBuckets.Count >= MaxTrackedRateBuckets)
+        {
+            PruneRateBuckets(now, enforceCapacityCap: true);
+        }
+
+        var queue = _rateBuckets.GetOrAdd(key, static _ => new Queue<DateTimeOffset>());
         var cutoff = now - window;
         lock (queue)
         {
@@ -1323,6 +1347,48 @@ public sealed class PasswordLifecycleService
             }
 
             queue.Enqueue(now);
+        }
+    }
+
+    private void PruneRateBuckets(DateTimeOffset now, bool enforceCapacityCap)
+    {
+        var globalCutoff = now - MaxTrackedWindow;
+        foreach (var kvp in _rateBuckets)
+        {
+            bool empty;
+            lock (kvp.Value)
+            {
+                while (kvp.Value.Count > 0 && kvp.Value.Peek() < globalCutoff)
+                {
+                    kvp.Value.Dequeue();
+                }
+
+                empty = kvp.Value.Count == 0;
+            }
+
+            if (empty)
+            {
+                _rateBuckets.TryRemove(kvp);
+            }
+        }
+
+        if (!enforceCapacityCap || _rateBuckets.Count < MaxTrackedRateBuckets)
+        {
+            return;
+        }
+
+        var toEvict = _rateBuckets.Count - MaxTrackedRateBuckets + 1;
+        foreach (var key in _rateBuckets.Keys)
+        {
+            if (toEvict <= 0)
+            {
+                break;
+            }
+
+            if (_rateBuckets.TryRemove(key, out _))
+            {
+                toEvict--;
+            }
         }
     }
 

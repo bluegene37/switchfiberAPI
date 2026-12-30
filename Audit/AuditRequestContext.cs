@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text.RegularExpressions;
 using SwitchReadApi.Audit;
 
@@ -114,18 +115,22 @@ public static class AuditRequestContext
 
     public static string? ResolveClientIp(HttpContext ctx)
     {
-        var forwarded = FirstNonEmptyHeader(ctx.Request.Headers, "X-Forwarded-For");
-        if (forwarded is not null)
+        var remoteIp = ctx.Connection.RemoteIpAddress;
+        if (remoteIp is null || IPAddress.IsLoopback(remoteIp))
         {
-            var commaIdx = forwarded.IndexOf(',');
-            var firstIp = (commaIdx >= 0 ? forwarded[..commaIdx] : forwarded).Trim();
-            if (!string.IsNullOrEmpty(firstIp))
+            var forwarded = FirstNonEmptyHeader(ctx.Request.Headers, "X-Forwarded-For");
+            if (forwarded is not null)
             {
-                return AuditWriter.Truncate(firstIp, 45);
+                var commaIdx = forwarded.IndexOf(',');
+                var firstIp = (commaIdx >= 0 ? forwarded[..commaIdx] : forwarded).Trim();
+                if (!string.IsNullOrEmpty(firstIp))
+                {
+                    return AuditWriter.Truncate(firstIp, 45);
+                }
             }
         }
 
-        return AuditWriter.Truncate(ctx.Connection.RemoteIpAddress?.ToString(), 45);
+        return AuditWriter.Truncate(remoteIp?.ToString(), 45);
     }
 
     public static string? ResolveUserAgent(HttpContext ctx) =>

@@ -972,6 +972,11 @@ public static partial class EmailEndpoints
         await using var conn = db.CreateConnection();
         await conn.OpenAsync(ct);
 
+        var lookupTrimmed = rawActor.Trim();
+        int? lookupId = int.TryParse(lookupTrimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedId)
+            ? parsedId
+            : null;
+
         const string activeUserSql = """
             SELECT TOP 1
                 id AS Id,
@@ -983,14 +988,18 @@ public static partial class EmailEndpoints
             FROM dbo.[User]
             WHERE active = 1
               AND (
-                  (email IS NOT NULL AND LOWER(LTRIM(RTRIM(email))) = LOWER(@RawActor))
-                  OR (username IS NOT NULL AND LOWER(LTRIM(RTRIM(username))) = LOWER(@RawActor))
-                  OR CAST(id AS NVARCHAR(32)) = @RawActor
+                  email = @LookupTrimmed
+                  OR username = @LookupTrimmed
+                  OR (@LookupId IS NOT NULL AND id = @LookupId)
               );
             """;
 
         var userRow = await conn.QuerySingleOrDefaultAsync<ActiveUserRow>(
-            new CommandDefinition(activeUserSql, new { RawActor = rawActor.Trim() }, commandTimeout: 10, cancellationToken: ct));
+            new CommandDefinition(
+                activeUserSql,
+                new { LookupTrimmed = lookupTrimmed, LookupId = lookupId },
+                commandTimeout: 10,
+                cancellationToken: ct));
 
         if (userRow is null)
         {

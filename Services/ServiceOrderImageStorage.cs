@@ -70,7 +70,7 @@ public sealed class ServiceOrderImageStorage
 
     private static readonly HashSet<string> AllowedExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".pdf"
+        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif", ".pdf"
     };
 
     private static readonly IReadOnlyDictionary<string, string> ContentTypeToExtension =
@@ -82,7 +82,7 @@ public sealed class ServiceOrderImageStorage
             ["image/webp"] = ".webp",
             ["image/gif"] = ".gif",
             ["image/heic"] = ".heic",
-            ["image/heif"] = ".heic",
+            ["image/heif"] = ".heif",
             ["application/pdf"] = ".pdf"
         };
 
@@ -95,6 +95,7 @@ public sealed class ServiceOrderImageStorage
             [".jpeg"] = "image/jpeg",
             [".gif"] = "image/gif",
             [".heic"] = "image/heic",
+            [".heif"] = "image/heif",
             [".pdf"] = "application/pdf"
         };
 
@@ -129,12 +130,116 @@ public sealed class ServiceOrderImageStorage
             return $"Unsupported file extension '{normalizedExtension}' for '{slotJsonName}'. Allowed: {string.Join(", ", AllowedExtensions)}.";
         }
 
+        var contentType = (file.ContentType ?? string.Empty).Split(';')[0].Trim();
+        if (!string.IsNullOrEmpty(contentType) &&
+            !string.Equals(contentType, "application/octet-stream", StringComparison.OrdinalIgnoreCase) &&
+            !ContentTypeToExtension.ContainsKey(contentType))
+        {
+            return $"Unsupported MIME content type '{contentType}' for '{slotJsonName}'.";
+        }
+
+        Span<byte> header = stackalloc byte[16];
+        var bytesRead = 0;
+        using (var stream = file.OpenReadStream())
+        {
+            while (bytesRead < header.Length)
+            {
+                var read = stream.Read(header[bytesRead..]);
+                if (read <= 0)
+                {
+                    break;
+                }
+
+                bytesRead += read;
+            }
+        }
+
+        if (!HasValidMagicSignature(normalizedExtension, header[..bytesRead]))
+        {
+            return $"Uploaded file for '{slotJsonName}' does not have a valid {normalizedExtension} file signature.";
+        }
+
         if (string.IsNullOrWhiteSpace(_options.ServiceOrderRootFolder))
         {
             return "Images:ServiceOrderRootFolder is not configured on this server.";
         }
 
         return null;
+    }
+
+    internal static bool HasValidMagicSignature(string extension, ReadOnlySpan<byte> header)
+    {
+        switch (extension.Trim().ToLowerInvariant())
+        {
+            case ".jpg":
+            case ".jpeg":
+                return header.Length >= 3 &&
+                       header[0] == 0xFF &&
+                       header[1] == 0xD8 &&
+                       header[2] == 0xFF;
+
+            case ".png":
+                return header.Length >= 8 &&
+                       header[0] == 0x89 &&
+                       header[1] == 0x50 &&
+                       header[2] == 0x4E &&
+                       header[3] == 0x47 &&
+                       header[4] == 0x0D &&
+                       header[5] == 0x0A &&
+                       header[6] == 0x1A &&
+                       header[7] == 0x0A;
+
+            case ".gif":
+                return header.Length >= 6 &&
+                       header[0] == 'G' &&
+                       header[1] == 'I' &&
+                       header[2] == 'F' &&
+                       header[3] == '8' &&
+                       (header[4] == '7' || header[4] == '9') &&
+                       header[5] == 'a';
+
+            case ".webp":
+                return header.Length >= 12 &&
+                       header[0] == 'R' &&
+                       header[1] == 'I' &&
+                       header[2] == 'F' &&
+                       header[3] == 'F' &&
+                       header[8] == 'W' &&
+                       header[9] == 'E' &&
+                       header[10] == 'B' &&
+                       header[11] == 'P';
+
+            case ".pdf":
+                return header.Length >= 5 &&
+                       header[0] == '%' &&
+                       header[1] == 'P' &&
+                       header[2] == 'D' &&
+                       header[3] == 'F' &&
+                       header[4] == '-';
+
+            case ".heic":
+            case ".heif":
+                if (header.Length < 12 ||
+                    header[4] != 'f' || header[5] != 't' || header[6] != 'y' || header[7] != 'p')
+                {
+                    return false;
+                }
+
+                var brand = header.Slice(8, 4);
+                return brand.SequenceEqual("heic"u8) ||
+                       brand.SequenceEqual("heix"u8) ||
+                       brand.SequenceEqual("hevc"u8) ||
+                       brand.SequenceEqual("hevx"u8) ||
+                       brand.SequenceEqual("heim"u8) ||
+                       brand.SequenceEqual("heis"u8) ||
+                       brand.SequenceEqual("hevm"u8) ||
+                       brand.SequenceEqual("hevs"u8) ||
+                       brand.SequenceEqual("mif1"u8) ||
+                       brand.SequenceEqual("msf1"u8);
+
+            default:
+                return false;
+        }
     }
 
     public async Task<string> SaveAsync(int serviceOrderId, string slotName, IFormFile file, CancellationToken ct)

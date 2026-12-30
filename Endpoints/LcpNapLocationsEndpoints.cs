@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using Dapper;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Caching.Memory;
 using SwitchReadApi.Common;
 using SwitchReadApi.Data;
 
@@ -12,6 +13,8 @@ public static class LcpNapLocationsEndpoints
     private const int DefaultLimit = 5;
     private const int MinLimit = 1;
     private const int MaxLimit = 20;
+    private const string SnapshotCacheKey = "SwitchReadApi:LcpNapLocations:Snapshot";
+    private static readonly TimeSpan SnapshotCacheTtl = TimeSpan.FromSeconds(20);
 
     public static void MapLcpNapLocationsEndpoints(this IEndpointRouteBuilder app)
     {
@@ -23,7 +26,9 @@ public static class LcpNapLocationsEndpoints
             [FromQuery] int? limit,
             [FromQuery] int? maxDistanceMeters,
             [FromQuery] bool? includeLcpOnly,
+            [FromQuery] bool? fresh,
             SqlConnectionFactory db,
+            IMemoryCache memoryCache,
             CancellationToken ct) =>
         {
             if (!lat.HasValue || !lng.HasValue || !IsValidCoordinates(lat.Value, lng.Value))
@@ -34,50 +39,70 @@ public static class LcpNapLocationsEndpoints
                 });
             }
 
-            const string locationsSql = """
-                SELECT
-                    id AS Id,
-                    lcp AS Lcp,
-                    nap AS Nap,
-                    lcpnap AS LcpNap,
-                    porttotal AS PortTotal,
-                    coordinates AS Coordinates,
-                    street AS Street,
-                    barangay AS Barangay,
-                    city AS City,
-                    region AS Region
-                FROM dbo.LCPNapLocation;
-                """;
+            LcpNapSnapshot? snapshot = null;
+            if (fresh != true)
+            {
+                memoryCache.TryGetValue(SnapshotCacheKey, out snapshot);
+            }
 
-            const string usedPortsSql = """
-                SELECT
-                    LTRIM(RTRIM(ISNULL(LCP, N''))) AS Lcp,
-                    LTRIM(RTRIM(ISNULL(NAP, N''))) AS Nap,
-                    LTRIM(RTRIM(ISNULL(LCPNAP, N''))) AS LcpNap,
-                    LTRIM(RTRIM(ISNULL(PORT, N''))) AS Port,
-                    LTRIM(RTRIM(ISNULL(LCPNAPPORT, N''))) AS LcpNapPort
-                FROM dbo.BILLING_DETAILS
-                WHERE ISNULL(BillingStatusCode, N'') <> N'BILL_PULL'
-                  AND LOWER(LTRIM(RTRIM(ISNULL(BILLINGSTATUS, N'')))) NOT IN (N'pullout', N'disconnected', N'cancelled', N'canceled')
-                  AND (
-                      NULLIF(LTRIM(RTRIM(ISNULL(PORT, N''))), N'') IS NOT NULL
-                      OR NULLIF(LTRIM(RTRIM(ISNULL(LCPNAPPORT, N''))), N'') IS NOT NULL
-                  );
-                """;
+            if (snapshot is null)
+            {
+                const string locationsSql = """
+                    SELECT
+                        id AS Id,
+                        lcp AS Lcp,
+                        nap AS Nap,
+                        lcpnap AS LcpNap,
+                        porttotal AS PortTotal,
+                        coordinates AS Coordinates,
+                        street AS Street,
+                        barangay AS Barangay,
+                        city AS City,
+                        region AS Region
+                    FROM dbo.LCPNapLocation;
+                    """;
 
-            await using var conn = db.CreateConnection();
-            await conn.OpenAsync(ct);
+                const string usedPortsSql = """
+                    SELECT
+                        LTRIM(RTRIM(ISNULL(LCP, N''))) AS Lcp,
+                        LTRIM(RTRIM(ISNULL(NAP, N''))) AS Nap,
+                        LTRIM(RTRIM(ISNULL(LCPNAP, N''))) AS LcpNap,
+                        LTRIM(RTRIM(ISNULL(PORT, N''))) AS Port,
+                        LTRIM(RTRIM(ISNULL(LCPNAPPORT, N''))) AS LcpNapPort
+                    FROM dbo.BILLING_DETAILS
+                    WHERE ISNULL(BillingStatusCode, N'') <> N'BILL_PULL'
+                      AND LOWER(LTRIM(RTRIM(ISNULL(BILLINGSTATUS, N'')))) NOT IN (N'pullout', N'disconnected', N'cancelled', N'canceled')
+                      AND (
+                          NULLIF(LTRIM(RTRIM(ISNULL(PORT, N''))), N'') IS NOT NULL
+                          OR NULLIF(LTRIM(RTRIM(ISNULL(LCPNAPPORT, N''))), N'') IS NOT NULL
+                      );
+                    """;
 
-            using var multi = await conn.QueryMultipleAsync(
-                new CommandDefinition(
-                    $"{locationsSql}\n{usedPortsSql}",
-                    commandTimeout: db.CommandTimeoutSeconds,
-                    cancellationToken: ct));
+                await using var conn = db.CreateConnection();
+                await conn.OpenAsync(ct);
 
-            var locations = (await multi.ReadAsync<LcpNapLocationRow>()).AsList();
-            var usedPortRows = (await multi.ReadAsync<UsedPortRow>()).AsList();
+                using var multi = await conn.QueryMultipleAsync(
+                    new CommandDefinition(
+                        $"{locationsSql}\n{usedPortsSql}",
+                        commandTimeout: db.CommandTimeoutSeconds,
+                        cancellationToken: ct));
 
-            var response = FindNearestLocations(lat.Value, lng.Value, limit, maxDistanceMeters, locations, usedPortRows, includeLcpOnly ?? false);
+                var locations = (await multi.ReadAsync<LcpNapLocationRow>()).AsList();
+                var usedPortRows = (await multi.ReadAsync<UsedPortRow>()).AsList();
+                var portLookup = BuildUsedPortLookup(usedPortRows);
+                snapshot = new LcpNapSnapshot(locations, portLookup);
+
+                memoryCache.Set(SnapshotCacheKey, snapshot, SnapshotCacheTtl);
+            }
+
+            var response = FindNearestLocationsFromLookup(
+                lat.Value,
+                lng.Value,
+                limit,
+                maxDistanceMeters,
+                snapshot.Locations,
+                snapshot.PortLookup,
+                includeLcpOnly ?? false);
             return Results.Ok(response);
         })
         .CacheOutput("SingleItem")
@@ -158,6 +183,19 @@ public static class LcpNapLocationsEndpoints
         IReadOnlyList<UsedPortRow> usedPortRows,
         bool includeLcpOnly = false)
     {
+        var portLookup = BuildUsedPortLookup(usedPortRows);
+        return FindNearestLocationsFromLookup(lat, lng, limit, maxDistanceMeters, locations, portLookup, includeLcpOnly);
+    }
+
+    private static NearestLcpNapLocationsResponse FindNearestLocationsFromLookup(
+        double lat,
+        double lng,
+        int? limit,
+        int? maxDistanceMeters,
+        IReadOnlyList<LcpNapLocationRow> locations,
+        UsedPortLookup portLookup,
+        bool includeLcpOnly)
+    {
         var effectiveLimit = Math.Clamp(limit ?? DefaultLimit, MinLimit, MaxLimit);
         var hasMaxDistance = maxDistanceMeters.HasValue && maxDistanceMeters.Value > 0;
 
@@ -190,7 +228,6 @@ public static class LcpNapLocationsEndpoints
             .Take(effectiveLimit)
             .ToList();
 
-        var portLookup = BuildUsedPortLookup(usedPortRows);
         var items = new List<NearestLcpNapLocationItemDto>(topMatches.Count);
 
         foreach (var match in topMatches)
@@ -355,6 +392,10 @@ public static class LcpNapLocationsEndpoints
 
         return sb.ToString();
     }
+
+    private sealed record LcpNapSnapshot(
+        IReadOnlyList<LcpNapLocationRow> Locations,
+        UsedPortLookup PortLookup);
 
     private sealed record NormalizedUsedPortRow(string Port, string LcpNapPort);
 

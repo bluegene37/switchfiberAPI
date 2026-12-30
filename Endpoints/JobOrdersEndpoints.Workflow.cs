@@ -30,7 +30,9 @@ public static partial class JobOrdersEndpoints
 
             ctx.Response.Headers["Content-Disposition"] = $"inline; filename=\"{fileName}\"";
             return Results.Bytes(generated.PdfBytes, "application/pdf");
-        }).WithSummary("Generate Job Order Subscription Agreement PDF");
+        })
+        .RequireRateLimiting("ContractPdf")
+        .WithSummary("Generate Job Order Subscription Agreement PDF");
 
         group.MapPost("/{id:int}/contract/send", async (
             int id,

@@ -57,7 +57,7 @@ public static class InvoicesEndpoints
         };
 
     private const string WatermarkSql =
-        "SELECT CONCAT(COUNT(*), '|', ISNULL(MAX(Id), 0), '|', ISNULL(CONVERT(varchar(30), MAX(ModifiedDate), 126), ''), '|', ISNULL(CAST(MAX(RowVersion) AS varchar(30)), ''), '|', ISNULL(CAST(SUM(ISNULL(ReceivedPayment, 0)) AS varchar(40)), '')) FROM dbo.Invoices";
+        "SELECT CONCAT(COUNT(*), '|', ISNULL(MAX(Id), 0), '|', ISNULL(CONVERT(varchar(30), MAX(ModifiedDate), 126), ''), '|', CONVERT(BIGINT, ISNULL(MAX(RowVersion), 0))) FROM dbo.Invoices";
 
     public static void MapInvoicesEndpoints(this IEndpointRouteBuilder app)
     {

@@ -299,6 +299,11 @@ public sealed class GpsBearerAuthService
 
             if (string.Equals(alg, "HS256", StringComparison.Ordinal) && _hs256KeyBytes is not null)
             {
+                if (!HasAllowedAudience(payload, _allowedAudiences))
+                {
+                    return Unauthorized("Invalid token audience", "Bearer token audience is not accepted for GPS API.");
+                }
+
                 var expectedMac = HMACSHA256.HashData(_hs256KeyBytes, signingInputBytes);
                 if (!CryptographicOperations.FixedTimeEquals(expectedMac, signatureBytes))
                 {

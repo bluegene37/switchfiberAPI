@@ -8,7 +8,9 @@ public static class AuthPasswordEndpoints
 {
     public static void MapAuthPasswordEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v2/auth").WithTags("Auth v2");
+        var group = app.MapGroup("/api/v2/auth")
+            .WithTags("Auth v2")
+            .RequireRateLimiting("AuthEndpoints");
 
         group.MapPost("/forgot-password", async (
             HttpContext ctx,

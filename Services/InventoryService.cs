@@ -210,17 +210,15 @@ public sealed class InventoryService
             ORDER BY TotalConsumedBase DESC, OrderCount DESC;
             """;
 
-        var summary = await conn.QuerySingleAsync<InvDashboardDto>(
-            new CommandDefinition(summarySql, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct));
+        using var multi = await conn.QueryMultipleAsync(new CommandDefinition(
+            $"{summarySql}\n{dailySql}\n{teamSql}\n{topItemsSql}",
+            commandTimeout: _db.CommandTimeoutSeconds,
+            cancellationToken: ct));
 
-        var daily = (await conn.QueryAsync<InvDailyConsumptionDto>(
-            new CommandDefinition(dailySql, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct))).AsList();
-
-        var teams = (await conn.QueryAsync<InvTeamConsumptionDto>(
-            new CommandDefinition(teamSql, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct))).AsList();
-
-        var topItems = (await conn.QueryAsync<InvTopConsumedItemDto>(
-            new CommandDefinition(topItemsSql, commandTimeout: _db.CommandTimeoutSeconds, cancellationToken: ct))).AsList();
+        var summary = await multi.ReadSingleAsync<InvDashboardDto>();
+        var daily = (await multi.ReadAsync<InvDailyConsumptionDto>()).AsList();
+        var teams = (await multi.ReadAsync<InvTeamConsumptionDto>()).AsList();
+        var topItems = (await multi.ReadAsync<InvTopConsumedItemDto>()).AsList();
 
         var lowStock = await ListItemsCoreAsync(
             conn,
@@ -631,9 +629,10 @@ public sealed class InventoryService
         int? limit,
         CancellationToken ct)
     {
+        var clampedLimit = limit.HasValue ? Math.Clamp(limit.Value, 1, 1000) : (int?)null;
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct);
-        return await ListItemsCoreAsync(conn, search, categoryId, trackingMode, fieldScope, lowStockOnly, includeInactive, limit, ct);
+        return await ListItemsCoreAsync(conn, search, categoryId, trackingMode, fieldScope, lowStockOnly, includeInactive, clampedLimit, ct);
     }
 
     public async Task<InvItemDetailDto?> GetItemDetailAsync(int itemId, CancellationToken ct)
@@ -3120,9 +3119,10 @@ public sealed class InventoryService
         int? limit,
         CancellationToken ct)
     {
+        var clampedLimit = Math.Clamp(limit ?? 200, 1, 1000);
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct);
-        return await ListMovementsCoreAsync(conn, itemId, locationId, movementType, hasVarianceOnly, fromUtc, toUtc, search, limit, ct);
+        return await ListMovementsCoreAsync(conn, itemId, locationId, movementType, hasVarianceOnly, fromUtc, toUtc, search, clampedLimit, ct);
     }
 
     public async Task<IReadOnlyList<InvTeamVarianceRowDto>> GetTeamVarianceReportAsync(
@@ -3317,7 +3317,7 @@ public sealed class InventoryService
         CancellationToken ct,
         int? exactItemId = null)
     {
-        var topClause = limit is > 0 ? $"TOP ({Math.Min(limit.Value, 1000)}) " : string.Empty;
+        var topClause = limit.HasValue ? $"TOP ({Math.Clamp(limit.Value, 1, 1000)}) " : string.Empty;
         var sql = $"""
             ;WITH BalAgg AS (
                 SELECT

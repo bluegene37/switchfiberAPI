@@ -58,7 +58,7 @@ public sealed class DatabaseOptions
     public const string SectionName = "Database";
 
     public int CommandTimeoutSeconds { get; set; } = 60;
-    public int ConnectTimeoutSeconds { get; set; } = 30;
+    public int ConnectTimeoutSeconds { get; set; } = 45;
     public int MinPoolSize { get; set; } = 10;
     public int MaxPoolSize { get; set; } = 200;
 }

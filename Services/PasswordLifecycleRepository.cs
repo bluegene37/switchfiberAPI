@@ -1,4 +1,5 @@
 using System.Data;
+using System.Globalization;
 using Dapper;
 using Microsoft.Data.SqlClient;
 using SwitchReadApi.Data;
@@ -167,13 +168,13 @@ public sealed class SqlPasswordLifecycleRepository : IPasswordLifecycleRepositor
                     al.Name AS AccessLevelName
                 FROM dbo.[User] u
                 LEFT JOIN dbo.accesslevel al ON al.Id = u.accesslevel_id
-                WHERE (u.username IS NOT NULL AND LOWER(LTRIM(RTRIM(u.username))) = LOWER(@Username))
-                   OR (u.email IS NOT NULL AND LOWER(LTRIM(RTRIM(u.email))) = LOWER(@Email))
+                WHERE u.username = @Username
+                   OR u.email = @Email
                 ORDER BY
                     CASE
-                        WHEN u.username IS NOT NULL AND LOWER(LTRIM(RTRIM(u.username))) = LOWER(@Username)
-                         AND u.email IS NOT NULL AND LOWER(LTRIM(RTRIM(u.email))) = LOWER(@Email) THEN 0
-                        WHEN u.username IS NOT NULL AND LOWER(LTRIM(RTRIM(u.username))) = LOWER(@Username) THEN 1
+                        WHEN u.username = @Username
+                         AND u.email = @Email THEN 0
+                        WHEN u.username = @Username THEN 1
                         ELSE 2
                     END ASC,
                     ISNULL(u.active, 0) DESC,
@@ -194,6 +195,10 @@ public sealed class SqlPasswordLifecycleRepository : IPasswordLifecycleRepositor
             return null;
         }
 
+        int? lookupId = allowNumericId && int.TryParse(lookup, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedId)
+            ? parsedId
+            : null;
+
         var singleSql = allowNumericId
             ? """
               SELECT TOP 1
@@ -209,9 +214,9 @@ public sealed class SqlPasswordLifecycleRepository : IPasswordLifecycleRepositor
                   al.Name AS AccessLevelName
               FROM dbo.[User] u
               LEFT JOIN dbo.accesslevel al ON al.Id = u.accesslevel_id
-              WHERE (u.email IS NOT NULL AND LOWER(LTRIM(RTRIM(u.email))) = LOWER(@Lookup))
-                 OR (u.username IS NOT NULL AND LOWER(LTRIM(RTRIM(u.username))) = LOWER(@Lookup))
-                 OR CAST(u.id AS NVARCHAR(32)) = @Lookup
+              WHERE u.email = @LookupTrimmed
+                 OR u.username = @LookupTrimmed
+                 OR (@LookupId IS NOT NULL AND u.id = @LookupId)
               ORDER BY ISNULL(u.active, 0) DESC, u.id ASC;
               """
             : """
@@ -228,13 +233,17 @@ public sealed class SqlPasswordLifecycleRepository : IPasswordLifecycleRepositor
                   al.Name AS AccessLevelName
               FROM dbo.[User] u
               LEFT JOIN dbo.accesslevel al ON al.Id = u.accesslevel_id
-              WHERE (u.email IS NOT NULL AND LOWER(LTRIM(RTRIM(u.email))) = LOWER(@Lookup))
-                 OR (u.username IS NOT NULL AND LOWER(LTRIM(RTRIM(u.username))) = LOWER(@Lookup))
+              WHERE u.email = @LookupTrimmed
+                 OR u.username = @LookupTrimmed
               ORDER BY ISNULL(u.active, 0) DESC, u.id ASC;
               """;
 
         return await conn.QuerySingleOrDefaultAsync<PasswordUserRecord>(
-            new CommandDefinition(singleSql, new { Lookup = lookup }, commandTimeout: 10, cancellationToken: ct));
+            new CommandDefinition(
+                singleSql,
+                new { LookupTrimmed = lookup, LookupId = lookupId },
+                commandTimeout: 10,
+                cancellationToken: ct));
     }
 
     public async Task<PasswordUserRecord?> FindActiveActorAsync(string rawActor, CancellationToken ct)
@@ -244,6 +253,10 @@ public sealed class SqlPasswordLifecycleRepository : IPasswordLifecycleRepositor
         {
             return null;
         }
+
+        int? lookupId = int.TryParse(lookup, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedId)
+            ? parsedId
+            : null;
 
         const string sql = """
             SELECT TOP 1
@@ -261,9 +274,9 @@ public sealed class SqlPasswordLifecycleRepository : IPasswordLifecycleRepositor
             LEFT JOIN dbo.accesslevel al ON al.Id = u.accesslevel_id
             WHERE ISNULL(u.active, 0) = 1
               AND (
-                  (u.email IS NOT NULL AND LOWER(LTRIM(RTRIM(u.email))) = LOWER(@RawActor))
-                  OR (u.username IS NOT NULL AND LOWER(LTRIM(RTRIM(u.username))) = LOWER(@RawActor))
-                  OR CAST(u.id AS NVARCHAR(32)) = @RawActor
+                  u.email = @LookupTrimmed
+                  OR u.username = @LookupTrimmed
+                  OR (@LookupId IS NOT NULL AND u.id = @LookupId)
               )
             ORDER BY u.id ASC;
             """;
@@ -272,7 +285,11 @@ public sealed class SqlPasswordLifecycleRepository : IPasswordLifecycleRepositor
         await conn.OpenAsync(ct);
 
         return await conn.QuerySingleOrDefaultAsync<PasswordUserRecord>(
-            new CommandDefinition(sql, new { RawActor = lookup }, commandTimeout: 10, cancellationToken: ct));
+            new CommandDefinition(
+                sql,
+                new { LookupTrimmed = lookup, LookupId = lookupId },
+                commandTimeout: 10,
+                cancellationToken: ct));
     }
 
     public async Task<DateTime?> GetLatestTokenCreatedAtUtcAsync(int userId, CancellationToken ct)

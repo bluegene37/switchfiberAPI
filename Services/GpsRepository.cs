@@ -917,19 +917,28 @@ public sealed class SqlGpsRepository : IGpsRepository
 
     private static Task<int?> QueryActiveUserByIdentifierAsync(SqlConnection conn, string identifier, CancellationToken ct)
     {
+        var lookupTrimmed = identifier.Trim();
+        int? lookupId = int.TryParse(lookupTrimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedId)
+            ? parsedId
+            : null;
+
         const string sql = """
             SELECT TOP 1 id
             FROM dbo.[User]
             WHERE active = 1
               AND (
-                  (email IS NOT NULL AND LOWER(LTRIM(RTRIM(email))) = LOWER(@RawActor))
-                  OR (username IS NOT NULL AND LOWER(LTRIM(RTRIM(username))) = LOWER(@RawActor))
-                  OR CAST(id AS NVARCHAR(32)) = @RawActor
+                  email = @LookupTrimmed
+                  OR username = @LookupTrimmed
+                  OR (@LookupId IS NOT NULL AND id = @LookupId)
               );
             """;
 
         return conn.QuerySingleOrDefaultAsync<int?>(
-            new CommandDefinition(sql, new { RawActor = identifier }, commandTimeout: 10, cancellationToken: ct));
+            new CommandDefinition(
+                sql,
+                new { LookupTrimmed = lookupTrimmed, LookupId = lookupId },
+                commandTimeout: 10,
+                cancellationToken: ct));
     }
 
     private static async Task<TechDefaults> ResolveTechDefaultsAsync(SqlConnection conn, int userId, CancellationToken ct)
